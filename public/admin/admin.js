@@ -189,7 +189,8 @@ document.addEventListener("DOMContentLoaded", () => {
     if (res.status === 401 && !url.includes('/api/admin/login') && !url.includes('/api/admin/me')) {
       authToken = null;
       sessionStorage.removeItem("admin_token");
-      if (loginOverlay) loginOverlay.style.display = "flex";
+      try { localStorage.removeItem("admin_token"); } catch (_) {}
+      showLogin();
       if (loginAlert) {
         loginAlert.textContent = "Your session expired or was reset. Please log in to authorize and save your changes.";
         loginAlert.style.display = "block";
@@ -289,7 +290,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const localVer = localConfig?.metadata?.version || 0;
       const serverVer = serverDraft?.metadata?.version || 0;
 
-      if (localConfig && localConfig.branding && (!serverDraft || localVer >= serverVer || localTime >= serverTime)) {
+      if (localConfig && localConfig.branding && (!serverDraft || (localVer > serverVer && localTime > serverTime))) {
         draftConfig = { ...(serverDraft || {}), ...localConfig };
         apiFetch('/api/admin/config/draft', {
           method: 'POST',
@@ -753,7 +754,7 @@ document.addEventListener("DOMContentLoaded", () => {
         if (res.ok && data.success) {
           if (data.config) draftConfig = data.config;
           try {
-            localStorage.setItem('mofa_published_config', JSON.stringify(draftConfig));
+            localStorage.setItem('mofa_draft_config', JSON.stringify(draftConfig));
           } catch (_) {}
           showToast("Draft saved successfully. Click 'Publish to Live Site' when ready.", "success");
           await checkPublishingStatus();
@@ -824,6 +825,14 @@ document.addEventListener("DOMContentLoaded", () => {
       try {
         const res = await apiFetch('/api/admin/config/discard', { method: 'POST' });
         if (res.ok) {
+          try {
+            localStorage.removeItem('mofa_draft_config');
+            const pubRes = await fetch('/api/public/config?_t=' + Date.now());
+            if (pubRes.ok) {
+              const pubCfg = await pubRes.json();
+              localStorage.setItem('mofa_published_config', JSON.stringify(pubCfg));
+            }
+          } catch (_) {}
           showToast("Draft discarded. Reset to live published version.", "success");
           await loadDraftConfig();
           await checkPublishingStatus();
@@ -873,6 +882,7 @@ document.addEventListener("DOMContentLoaded", () => {
           const data = await res.json();
 
           if (res.ok && data.success) {
+            draftConfig = draftConfig || {};
             draftConfig.branding = draftConfig.branding || {};
             draftConfig.branding.logoUrl = data.fileUrl;
             draftConfig.branding.logoType = 'custom_image';
@@ -990,6 +1000,9 @@ document.addEventListener("DOMContentLoaded", () => {
           if (res.ok && data.success) {
             const footerLogoUrlInput = document.getElementById("cfgFooterLogoUrl");
             if (footerLogoUrlInput) footerLogoUrlInput.value = data.fileUrl;
+            const radFooterCust = document.getElementById("radioFooterLogoCustom");
+            if (radFooterCust) radFooterCust.checked = true;
+            handleFooterLogoRadioToggle();
             const logoImg = document.getElementById("footerLogoPreviewImg");
             if (logoImg) {
               logoImg.src = data.fileUrl;
@@ -1657,14 +1670,20 @@ document.addEventListener("DOMContentLoaded", () => {
     // 6. Watermark & Disclaimer Checkboxes
     const chkWm = document.getElementById("cfgStampShowWatermark");
     const chkDisc = document.getElementById("cfgStampShowDisclaimer");
-    [chkWm, chkDisc].forEach(chk => {
-      if (chk) {
-        chk.addEventListener("change", () => {
-          applyStampLayoutToStage();
-          if (typeof markDraftDirty === "function") markDraftDirty();
-        });
-      }
-    });
+    if (chkWm) {
+      chkWm.addEventListener("change", () => {
+        currentStampLayout.enableWatermark = chkWm.checked;
+        applyStampLayoutToStage();
+        if (typeof markDraftDirty === "function") markDraftDirty();
+      });
+    }
+    if (chkDisc) {
+      chkDisc.addEventListener("change", () => {
+        currentStampLayout.enableDisclaimer = chkDisc.checked;
+        applyStampLayoutToStage();
+        if (typeof markDraftDirty === "function") markDraftDirty();
+      });
+    }
 
     // 7. Reset Layout Button
     const btnReset = document.getElementById("btnResetStampLayout");
@@ -2303,12 +2322,31 @@ document.addEventListener("DOMContentLoaded", () => {
   const statTotalVerified = document.getElementById("statTotalVerified");
   const statTotalFlagged = document.getElementById("statTotalFlagged");
 
+  function safeSaveRecordsBackup(records) {
+    if (!Array.isArray(records)) return;
+    try {
+      localStorage.setItem("mofa_records_backup", JSON.stringify(records));
+    } catch (_) {
+      // If quota exceeded due to large embedded PDFs, store slimmed records keeping URLs
+      try {
+        const slim = records.map(r => {
+          const copy = { ...r };
+          if (copy.pdfData && copy.pdfData.length > 50000 && copy.pdfUrl) delete copy.pdfData;
+          if (copy.signatureData && copy.signatureData.length > 50000 && copy.signatureUrl) delete copy.signatureData;
+          return copy;
+        });
+        localStorage.setItem("mofa_records_backup", JSON.stringify(slim));
+      } catch (_) {}
+    }
+  }
+
   async function loadRecords() {
     const q = recordSearchInput ? recordSearchInput.value.trim() : "";
     const status = recordStatusFilter ? recordStatusFilter.value : "ALL";
 
     try {
-      const res = await apiFetch(`/api/admin/records?q=${encodeURIComponent(q)}&status=${status}`);
+      // Always fetch full authoritative list from server before merging & filtering client-side
+      const res = await apiFetch('/api/admin/records');
       let serverRecords = [];
       if (res.ok) {
         serverRecords = await res.json();
@@ -2324,15 +2362,12 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       } catch (_) {}
 
-      // Build unified merged map (server + local browser backup)
+      // Build unified merged map (server is authoritative for existing records)
       const mergedMap = new Map();
-      const serverDocs = new Set();
       if (Array.isArray(serverRecords)) {
         serverRecords.forEach(r => {
           if (r && r.docNumber) {
-            const key = r.docNumber.toUpperCase();
-            mergedMap.set(key, r);
-            serverDocs.add(key);
+            mergedMap.set(r.docNumber.toUpperCase(), r);
           }
         });
       }
@@ -2345,11 +2380,15 @@ document.addEventListener("DOMContentLoaded", () => {
           mergedMap.set(key, r);
           missingOnServer.push(r);
         } else {
-          // Merge local data into server data to preserve custom signature or PDF data if local is richer
+          // Prefer server record, only restore missing binary blobs if server lacks them for same URL
           const existing = mergedMap.get(key);
-          const merged = { ...existing, ...r };
-          if (!merged.pdfData && existing.pdfData) merged.pdfData = existing.pdfData;
-          if (!merged.signatureData && existing.signatureData) merged.signatureData = existing.signatureData;
+          const merged = { ...existing };
+          if (!merged.pdfData && r.pdfData && (!merged.pdfUrl || merged.pdfUrl === r.pdfUrl)) {
+            merged.pdfData = r.pdfData;
+          }
+          if (!merged.signatureData && r.signatureData && (!merged.signatureUrl || merged.signatureUrl === r.signatureUrl)) {
+            merged.signatureData = r.signatureData;
+          }
           mergedMap.set(key, merged);
         }
       });
@@ -2376,9 +2415,7 @@ document.addEventListener("DOMContentLoaded", () => {
       updateRecordStats(cachedRecords);
 
       // Keep local backup completely up to date with merged authoritative set
-      try {
-        localStorage.setItem("mofa_records_backup", JSON.stringify(cachedRecords));
-      } catch (_) {}
+      safeSaveRecordsBackup(cachedRecords);
 
       // Auto-heal server in background if any local records are missing on server
       if (missingOnServer.length > 0) {
@@ -2415,7 +2452,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function updateRecordStats(records) {
     const verified = records.filter(r => r.status === 'VERIFIED').length;
-    const flagged = records.filter(r => r.status === 'EXPIRED' || r.status === 'REVOKED').length;
+    const flagged = records.filter(r => r.status === 'EXPIRED' || r.status === 'REVOKED' || r.status === 'SUSPENDED').length;
     if (statTotalVerified) statTotalVerified.textContent = verified;
     if (statTotalFlagged) statTotalFlagged.textContent = flagged;
   }
@@ -2425,7 +2462,7 @@ document.addEventListener("DOMContentLoaded", () => {
     recordsTableBody.innerHTML = "";
 
     if (records.length === 0) {
-      recordsTableBody.innerHTML = `<tr><td colspan="6" style="text-align: center; color: #6b7280; padding: 25px;">No matching documents registered.</td></tr>`;
+      recordsTableBody.innerHTML = `<tr><td colspan="7" style="text-align: center; color: #6b7280; padding: 25px;">No matching documents registered.</td></tr>`;
       return;
     }
 
@@ -2439,8 +2476,9 @@ document.addEventListener("DOMContentLoaded", () => {
       if (rec.status === 'REVOKED') statusClass = "badge-revoked";
       if (rec.status === 'SUSPENDED') statusClass = "badge-suspended";
 
-      const pdfBadge = (rec.pdfFileName || rec.pdfUrl)
-        ? `<a href="${rec.pdfUrl || ('/uploads/' + rec.pdfFileName)}" target="_blank" class="badge-pdf" style="display: inline-block; padding: 2px 7px; background: #e0f2fe; color: #0369a1; border-radius: 4px; font-size: 0.75rem; font-weight: 700; text-decoration: none;">PDF ↗</a>`
+      const pdfHref = rec.pdfUrl || (rec.pdfFileName ? ('/uploads/' + encodeURIComponent(rec.pdfFileName)) : '');
+      const pdfBadge = pdfHref
+        ? `<a href="${escapeHtml(pdfHref)}" target="_blank" rel="noopener noreferrer" class="badge-pdf" style="display: inline-block; padding: 2px 7px; background: #e0f2fe; color: #0369a1; border-radius: 4px; font-size: 0.75rem; font-weight: 700; text-decoration: none;">PDF ↗</a>`
         : `<span style="color: #94a3b8; font-size: 0.75rem;">None</span>`;
 
       row.innerHTML = `
@@ -2474,7 +2512,7 @@ document.addEventListener("DOMContentLoaded", () => {
         const baseOrigin = (window.location.origin && !window.location.origin.includes('localhost') && !window.location.origin.includes('127.0.0.1') && !window.location.origin.startsWith('file'))
           ? window.location.origin
           : 'https://apostille-mofa-gov-pk-verify-attestation.vercel.app';
-        const url = `${baseOrigin}/index.html?doc=${encodeURIComponent(doc)}&date=${encodeURIComponent(date)}`;
+        const url = `${baseOrigin}/index.html?doc=${encodeURIComponent(doc || "")}&date=${encodeURIComponent(date || "")}`;
         navigator.clipboard.writeText(url).then(() => {
           showToast(`Copied verified QR link for ${doc}`, "success");
         }).catch(() => {
@@ -2493,7 +2531,7 @@ document.addEventListener("DOMContentLoaded", () => {
         const baseOrigin = (window.location.origin && !window.location.origin.includes('localhost') && !window.location.origin.includes('127.0.0.1') && !window.location.origin.startsWith('file'))
           ? window.location.origin
           : 'https://apostille-mofa-gov-pk-verify-attestation.vercel.app';
-        const url = `${baseOrigin}/index.html?doc=${encodeURIComponent(doc)}&date=${encodeURIComponent(date)}`;
+        const url = `${baseOrigin}/index.html?doc=${encodeURIComponent(doc || "")}&date=${encodeURIComponent(date || "")}`;
         if (typeof window.renderQRCodeDataURL === 'function') {
           const dataUrl = window.renderQRCodeDataURL(url, 1000);
           if (dataUrl) {
@@ -2537,6 +2575,7 @@ document.addEventListener("DOMContentLoaded", () => {
         document.getElementById("recPdfFileName").value = rec.pdfFileName || "";
         document.getElementById("recPdfUrl").value = rec.pdfUrl || "";
         stagedRecordPdfData = rec.pdfData || "";
+        recordPdfCleared = false;
 
         const recSig = rec.signatureUrl || "/uploads/signature_ali_faraz_clean.png";
         document.getElementById("recSignatureUrl").value = recSig;
@@ -2566,13 +2605,13 @@ document.addEventListener("DOMContentLoaded", () => {
         if (!confirm(`Are you sure you want to permanently delete document ${targetRec?.docNumber || id}?`)) return;
 
         try {
-          const res = await apiFetch(`/api/admin/records/${id}`, { method: 'DELETE' });
+          const res = await apiFetch(`/api/admin/records/${encodeURIComponent(id)}`, { method: 'DELETE' });
           if (res.ok) {
             // Also remove from client backup so it doesn't auto-restore
             try {
               const curBackup = JSON.parse(localStorage.getItem('mofa_records_backup') || '[]');
               const filtered = curBackup.filter(r => r.id !== id && (!targetRec || r.docNumber?.toUpperCase() !== targetRec.docNumber?.toUpperCase()));
-              localStorage.setItem('mofa_records_backup', JSON.stringify(filtered));
+              safeSaveRecordsBackup(filtered);
             } catch (_) {}
 
             showToast("Document deleted successfully.", "success");
@@ -2737,8 +2776,10 @@ document.addEventListener("DOMContentLoaded", () => {
   if (recordStatusFilter) recordStatusFilter.addEventListener("change", loadRecords);
 
   let stagedRecordPdfData = "";
+  let recordPdfCleared = false;
   if (btnAddNewRecord) {
     btnAddNewRecord.addEventListener("click", () => {
+      recordPdfCleared = false;
       recordModalTitle.textContent = "Register New Apostille / Document Certificate";
       document.getElementById("recordId").value = "";
       recordForm.reset();
@@ -2781,9 +2822,15 @@ document.addEventListener("DOMContentLoaded", () => {
         showToast("Please select a PDF document.", "error");
         return;
       }
+      if (file.size > 10 * 1024 * 1024) {
+        showToast("PDF file exceeds 10MB limit.", "error");
+        recPdfFileInput.value = "";
+        return;
+      }
       const reader = new FileReader();
       reader.onload = async () => {
         stagedRecordPdfData = reader.result;
+        recordPdfCleared = false;
         try {
           showToast("Uploading document PDF...", "info");
           const res = await apiFetch('/api/admin/upload', {
@@ -2822,6 +2869,7 @@ document.addEventListener("DOMContentLoaded", () => {
       document.getElementById("recPdfFileName").value = "";
       document.getElementById("recPdfUrl").value = "";
       stagedRecordPdfData = "";
+      recordPdfCleared = true;
       if (recPdfFileInput) recPdfFileInput.value = "";
       showToast("Document detached from this record.", "info");
     });
@@ -2842,7 +2890,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const signatureDataVal = (typeof recSigStage !== 'undefined' && recSigStage.getStagedData())
         ? recSigStage.getStagedData()
         : ((document.getElementById("recSignatureUrl")?.value.startsWith('data:') ? document.getElementById("recSignatureUrl")?.value : "") || (existingRec ? existingRec.signatureData : "") || "");
-      const pdfDataVal = stagedRecordPdfData || (existingRec ? existingRec.pdfData : "") || "";
+      const pdfDataVal = recordPdfCleared ? "" : (stagedRecordPdfData || (existingRec ? existingRec.pdfData : "") || "");
 
       const payload = {
         docNumber: document.getElementById("recDocNumber").value.trim(),
@@ -2903,7 +2951,7 @@ document.addEventListener("DOMContentLoaded", () => {
             } else {
               curBackup.unshift(savedItem);
             }
-            localStorage.setItem('mofa_records_backup', JSON.stringify(curBackup));
+            safeSaveRecordsBackup(curBackup);
           } catch (_) {}
 
           await loadRecords();
@@ -2976,7 +3024,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const baseOrigin = (window.location.origin && !window.location.origin.includes('localhost') && !window.location.origin.includes('127.0.0.1') && !window.location.origin.startsWith('file'))
       ? window.location.origin
       : 'https://apostille-mofa-gov-pk-verify-attestation.vercel.app';
-    const pubUrl = `${baseOrigin}/index.html?doc=${encodeURIComponent(rec.docNumber)}&date=${encodeURIComponent(rec.issueDate)}`;
+    const pubUrl = `${baseOrigin}/index.html?doc=${encodeURIComponent(rec.docNumber || "")}&date=${encodeURIComponent(rec.issueDate || "")}`;
 
     if (numEl) numEl.textContent = rec.docNumber;
     if (urlInput) urlInput.value = pubUrl;
@@ -3153,7 +3201,7 @@ document.addEventListener("DOMContentLoaded", () => {
             } else {
               curBackup.unshift(data.record || { ...payload, id: `rec-${Date.now()}` });
             }
-            localStorage.setItem('mofa_records_backup', JSON.stringify(curBackup));
+            safeSaveRecordsBackup(curBackup);
           } catch (_) {}
 
           await loadRecords();
@@ -3709,7 +3757,14 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function adjustColorBrightness(hex, percent) {
-    let num = parseInt(hex.replace("#", ""), 16),
+    let clean = String(hex || "#01411c").replace("#", "").trim();
+    if (/^[0-9a-f]{3}$/i.test(clean)) {
+      clean = clean.split('').map(c => c + c).join('');
+    }
+    if (!/^[0-9a-f]{6}$/i.test(clean)) {
+      clean = "01411c";
+    }
+    let num = parseInt(clean, 16),
       amt = Math.round(2.55 * percent),
       R = (num >> 16) + amt,
       G = (num >> 8 & 0x00FF) + amt,

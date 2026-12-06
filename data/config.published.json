@@ -74,13 +74,6 @@
       "url": "https://apostille.mofa.gov.pk/verify-attestation",
       "target": "_self",
       "enabled": true
-    },
-    {
-      "id": "nav-test-1794244987216",
-      "label": "Main Organization Portal - 1794244987216",
-      "url": "https://myorganization.com/services",
-      "target": "_blank",
-      "enabled": true
     }
   ],
   "hero": {
@@ -196,8 +189,8 @@
     }
   },
   "metadata": {
-    "lastSavedAt": "2026-11-09T17:23:07.334Z",
-    "lastPublishedAt": "2026-11-09T17:23:07.343Z",
-    "version": 1016
+    "lastSavedAt": "2026-12-06T15:49:57.758Z",
+    "lastPublishedAt": "2026-12-06T15:50:05.052Z",
+    "version": 1024
   }
 }

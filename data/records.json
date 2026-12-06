@@ -1,35 +1,5 @@
 [
   {
-    "id": "rec-1794244993173-zeak",
-    "docNumber": "APO-SIG-1794244993172",
-    "applicantName": "Tariq Mehmood",
-    "documentType": "Export Certificate",
-    "documentCategory": "Commercial Document",
-    "country": "Pakistan",
-    "signedBy": "Director",
-    "capacity": "Director General",
-    "sealOf": "Chamber of Commerce",
-    "issuePlace": "Islamabad Pakistan",
-    "issueDate": "2026-10-18",
-    "expiryDate": "",
-    "issuingAuthority": "Ministry of Foreign Affairs",
-    "signatoryOfficer": "Ali Faraz",
-    "signatureUrl": "/uploads/sig_1794244993161.svg",
-    "signatureWidth": 88,
-    "signatureHeight": 34,
-    "signatureOffsetY": 0,
-    "signatureFilter": "none",
-    "signatureData": "",
-    "pdfFileName": "wLb2mwU18B98yhP5HgPkdE365DWUOhgJCl0djEsH.pdf",
-    "pdfUrl": "/uploads/wLb2mwU18B98yhP5HgPkdE365DWUOhgJCl0djEsH.pdf",
-    "pdfData": "",
-    "status": "VERIFIED",
-    "securityHash": "0ed23679059ef80f35f14910f62c63",
-    "notes": "Signature verification test record",
-    "createdAt": "2026-11-09T17:23:13.173Z",
-    "updatedAt": "2026-11-09T17:23:13.188Z"
-  },
-  {
     "docNumber": "APO-QWTU-DCIJ-AYXV",
     "issueDate": "2026-11-05",
     "applicantName": "Sana Ullah",
@@ -229,24 +199,6 @@
     "notes": "Revoked due to administrative compliance order #4492.",
     "createdAt": "2025-05-20T12:00:00Z",
     "signatureUrl": "/uploads/signature_ali_faraz_clean.png"
-  },
-  {
-    "docNumber": "HEAL-DOC-1794144536986",
-    "applicantName": "Healed Candidate",
-    "documentType": "Special Diplomatic Clearance",
-    "documentCategory": "Official Document",
-    "issueDate": "2026-10-27",
-    "status": "VERIFIED",
-    "id": "rec-heal-doc-1794144536986"
-  },
-  {
-    "docNumber": "HEAL-DOC-1793544015786",
-    "applicantName": "Healed Candidate",
-    "documentType": "Special Diplomatic Clearance",
-    "documentCategory": "Official Document",
-    "issueDate": "2026-10-27",
-    "status": "VERIFIED",
-    "id": "rec-heal-doc-1793544015786"
   },
   {
     "id": "rec-1794126880906-s006",

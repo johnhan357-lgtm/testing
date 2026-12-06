@@ -76,7 +76,7 @@ async function runAdminSidebarTests() {
   const loginRes = await post('/api/admin/login', { username: 'admin', password: 'admin123' });
   if (loginRes.status !== 200 || !loginRes.data.token) throw new Error('Login failed');
   const token = loginRes.data.token;
-  const authHeaders = { Authorization: `Bearer ${token}` };
+  const authHeaders = { Authorization: `Bearer ${token}`, 'x-skip-cloud-sync': '1' };
   console.log('✓ Admin authenticated successfully.');
 
   // Step 2: Fetch Admin Sidebar

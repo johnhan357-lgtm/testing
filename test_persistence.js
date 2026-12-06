@@ -30,7 +30,7 @@ async function runTests() {
     port: 3000,
     path: '/api/admin/login',
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' }
+    headers: { 'Content-Type': 'application/json', 'x-skip-cloud-sync': '1' }
   }, { username: 'admin', password: 'admin123' });
 
   let token = loginRes.body?.token;
@@ -41,7 +41,7 @@ async function runTests() {
       port: 3000,
       path: '/api/admin/login',
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' }
+      headers: { 'Content-Type': 'application/json', 'x-skip-cloud-sync': '1' }
     }, { username: 'admin', password: 'password123' });
     token = loginRes2.body?.token;
   }
@@ -57,7 +57,7 @@ async function runTests() {
     port: 3000,
     path: '/api/admin/records/export',
     method: 'GET',
-    headers: { 'Authorization': `Bearer ${token}` }
+    headers: { 'Authorization': `Bearer ${token}`, 'x-skip-cloud-sync': '1' }
   });
   console.log('Export records status:', exportRes.status, 'isArray:', Array.isArray(exportRes.body), 'count:', exportRes.body?.length);
   if (exportRes.status !== 200 || !Array.isArray(exportRes.body)) {
@@ -86,7 +86,7 @@ async function runTests() {
     path: '/api/admin/records/import',
     method: 'POST',
     headers: {
-      'Authorization': `Bearer ${token}`,
+      'Authorization': `Bearer ${token}`, 'x-skip-cloud-sync': '1',
       'Content-Type': 'application/json'
     }
   }, importPayload);
@@ -102,7 +102,7 @@ async function runTests() {
     port: 3000,
     path: '/api/admin/cloud-sync',
     method: 'GET',
-    headers: { 'Authorization': `Bearer ${token}` }
+    headers: { 'Authorization': `Bearer ${token}`, 'x-skip-cloud-sync': '1' }
   });
   console.log('Get Cloud Sync status:', cloudGetRes.status, 'repo:', cloudGetRes.body?.githubRepo);
   if (cloudGetRes.status !== 200 || !cloudGetRes.body?.githubRepo) {
@@ -116,7 +116,7 @@ async function runTests() {
     path: '/api/admin/cloud-sync',
     method: 'POST',
     headers: {
-      'Authorization': `Bearer ${token}`,
+      'Authorization': `Bearer ${token}`, 'x-skip-cloud-sync': '1',
       'Content-Type': 'application/json'
     }
   }, {
@@ -136,7 +136,7 @@ async function runTests() {
     port: 3000,
     path: '/api/verify',
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' }
+    headers: { 'Content-Type': 'application/json', 'x-skip-cloud-sync': '1' }
   }, {
     docNumber: healDocId,
     docDate: "2026-10-27",
@@ -155,13 +155,20 @@ async function runTests() {
     throw new Error('Self-healing verification failed');
   }
 
-  // Clean up test document
+  // Clean up test documents
   const deleteRes = await request({
     hostname: 'localhost',
     port: 3000,
     path: `/api/admin/records/rec-${testDocId}`,
     method: 'DELETE',
-    headers: { 'Authorization': `Bearer ${token}` }
+    headers: { 'Authorization': `Bearer ${token}`, 'x-skip-cloud-sync': '1' }
+  });
+  await request({
+    hostname: 'localhost',
+    port: 3000,
+    path: `/api/admin/records/${encodeURIComponent(healDocId)}`,
+    method: 'DELETE',
+    headers: { 'Authorization': `Bearer ${token}`, 'x-skip-cloud-sync': '1' }
   });
   console.log('Test record cleanup status:', deleteRes.status);
 

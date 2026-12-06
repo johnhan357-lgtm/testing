@@ -132,7 +132,7 @@ async function runApostilleTests() {
   const loginRes = await post('/api/admin/login', { username: 'admin', password: 'admin123' });
   assert.strictEqual(loginRes.status, 200);
   const token = loginRes.data.token;
-  const authHeaders = { Authorization: `Bearer ${token}` };
+  const authHeaders = { Authorization: `Bearer ${token}`, 'x-skip-cloud-sync': '1' };
   console.log('✓ Admin authenticated successfully.');
 
   // Step 5: Verify Certificate View Settings in Config Draft & Published
@@ -213,10 +213,11 @@ async function runApostilleTests() {
     req.end();
   });
   assert.strictEqual(delRes.status, 200, 'Test record should be deleted cleanly');
-  const uploadedPath = path.join(__dirname, uploadRes.data.fileUrl.replace(/^\//, ''));
-  if (fs.existsSync(uploadedPath)) {
-    try { fs.unlinkSync(uploadedPath); } catch {}
-  }
+  [path.join(__dirname, uploadRes.data.fileUrl.replace(/^\//, '')), path.join(__dirname, 'public', uploadRes.data.fileUrl.replace(/^\//, ''))].forEach(p => {
+    if (fs.existsSync(p)) {
+      try { fs.unlinkSync(p); } catch {}
+    }
+  });
   console.log(`✓ Test record and temporary upload cleaned up.`);
 
   // Step 9: Testing Signature Upload in All Formats (PNG, SVG, JPG, WEBP)
@@ -297,10 +298,11 @@ async function runApostilleTests() {
     req.end();
   });
   [uploadPngSig.data.fileUrl, uploadSvgSig.data.fileUrl].forEach(url => {
-    const fPath = path.join(__dirname, url.replace(/^\//, ''));
-    if (fs.existsSync(fPath)) {
-      try { fs.unlinkSync(fPath); } catch {}
-    }
+    [path.join(__dirname, url.replace(/^\//, '')), path.join(__dirname, 'public', url.replace(/^\//, ''))].forEach(fPath => {
+      if (fs.existsSync(fPath)) {
+        try { fs.unlinkSync(fPath); } catch {}
+      }
+    });
   });
   console.log(`✓ Temporary test signatures and record cleaned up.`);
 

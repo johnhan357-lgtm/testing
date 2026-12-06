@@ -133,7 +133,7 @@ async function runTests() {
   const goodLogin = await post('/api/admin/login', { username: 'admin', password: 'admin123' });
   if (goodLogin.status !== 200 || !goodLogin.data.token) throw new Error('Valid login failed');
   const token = goodLogin.data.token;
-  const authHeaders = { Authorization: `Bearer ${token}` };
+  const authHeaders = { Authorization: `Bearer ${token}`, 'x-skip-cloud-sync': '1' };
   console.log(`✓ Successful admin login: Token generated (${token.substring(0, 12)}...)`);
 
   // Test 4: Draft vs Publish Workflow & External Links (Rules 3 & 4)

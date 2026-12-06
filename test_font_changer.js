@@ -19,13 +19,17 @@ async function testFontChanger() {
   assert(loginRes.ok && loginData.token, "Admin login failed");
   const headers = {
     'Content-Type': 'application/json',
-    'Authorization': `Bearer ${loginData.token}`
+    'Authorization': `Bearer ${loginData.token}`,
+    'x-skip-cloud-sync': '1'
   };
   console.log("✓ Admin authenticated successfully.");
 
-  // 2. Fetch current draft
+  // 2. Fetch current draft & published snapshot for clean restore
+  const origPubRes = await fetch(`${BASE_URL}/api/public/config`);
+  const origPub = await origPubRes.json();
   const draftRes = await fetch(`${BASE_URL}/api/admin/config/draft`, { headers });
   const draft = await draftRes.json();
+  const origDraft = JSON.parse(JSON.stringify(draft));
   assert(draftRes.ok, "Could not fetch draft config");
 
   // 3. Set custom fonts on editable fields and theme
@@ -67,6 +71,11 @@ async function testFontChanger() {
   console.log("   - Convention Title: Fair (Playfair Display)");
   console.log("   - Signatory Officer: Times");
   console.log("   - Help Text: Helvetica");
+
+  // Restore original config so live portal is unchanged
+  await fetch(`${BASE_URL}/api/admin/config/draft`, { method: 'POST', headers, body: JSON.stringify(origPub) });
+  await fetch(`${BASE_URL}/api/admin/config/publish`, { method: 'POST', headers, body: JSON.stringify(origPub) });
+  await fetch(`${BASE_URL}/api/admin/config/draft`, { method: 'POST', headers, body: JSON.stringify(origDraft) });
 
   console.log("====================================================");
   console.log("   🎉 ALL FONT CHANGER TESTS PASSED SUCCESSFULLY!    ");

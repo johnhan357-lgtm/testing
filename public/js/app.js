@@ -42,6 +42,13 @@ document.addEventListener("DOMContentLoaded", async () => {
   const resHash = document.getElementById("resHash");
   const resultTable = document.querySelector(".result-table");
 
+  function escapeHtml(str) {
+    if (str === undefined || str === null) return "";
+    return String(str).replace(/[&<>"']/g, m => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    })[m]);
+  }
+
   // =========================================================================
   // TYPOGRAPHY & FONT MAP ENGINE
   // =========================================================================
@@ -233,8 +240,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
 
     // 3. Smart resolution:
-    // If localConfig has newer timestamp or version than serverConfig, KEEP localConfig!
-    // NEVER allow a stale server container to overwrite a newer local publication!
+    // Prefer authoritative serverConfig unless localConfig is strictly newer (ephemeral cold-start protection).
     let activeConfig = serverConfig;
     if (localConfig && localConfig.branding) {
       const localTime = new Date(localConfig.metadata?.lastPublishedAt || localConfig.metadata?.lastSavedAt || 0).getTime();
@@ -242,7 +248,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       const localVer = localConfig.metadata?.version || 0;
       const serverVer = serverConfig?.metadata?.version || 0;
 
-      if (!serverConfig || localVer >= serverVer || localTime >= serverTime) {
+      if (!serverConfig || (localVer > serverVer && localTime > serverTime)) {
         activeConfig = { ...(serverConfig || {}), ...localConfig };
       } else {
         activeConfig = serverConfig;
@@ -401,7 +407,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
         navHtml += `
           <li class="nav-item">
-            <a href="${item.url}" class="nav-link ${activeClass}" ${targetAttr}>${item.label}</a>
+            <a href="${escapeHtml(item.url)}" class="nav-link ${activeClass}" ${targetAttr}>${escapeHtml(item.label)}</a>
           </li>
         `;
         if (!isLast) {
@@ -438,10 +444,10 @@ document.addEventListener("DOMContentLoaded", async () => {
           ? cfg.verificationCard.helpText.trim()
           : "";
         if (customText) {
-          helpTextEl.innerHTML = customText.replace(/([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/g, '<a href="mailto:$1">$1</a>');
+          helpTextEl.innerHTML = escapeHtml(customText).replace(/([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/g, '<a href="mailto:$1">$1</a>');
           helpTextEl.style.display = "";
         } else if (cfg.verificationCard.supportEmail) {
-          const email = cfg.verificationCard.supportEmail;
+          const email = escapeHtml(cfg.verificationCard.supportEmail);
           helpTextEl.innerHTML = `If you need further help email <a href="mailto:${email}">${email}</a> with the certificate number and date`;
           helpTextEl.style.display = "";
         } else {
@@ -549,7 +555,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         activeFooterLinks.forEach((link, idx) => {
           const isLast = idx === activeFooterLinks.length - 1;
           const target = link.target === '_blank' ? 'target="_blank" rel="noopener noreferrer"' : '';
-          footHtml += `<li><a href="${link.url}" ${target}>${link.label}</a></li>`;
+          footHtml += `<li><a href="${escapeHtml(link.url)}" ${target}>${escapeHtml(link.label)}</a></li>`;
           if (!isLast) {
             footHtml += `<li class="footer-divider" aria-hidden="true">|</li>`;
           }
@@ -902,7 +908,8 @@ document.addEventListener("DOMContentLoaded", async () => {
         };
         aposSigImg.src = sigSrc;
       } else if (aposSigGraphic) {
-        aposSigGraphic.innerHTML = `<img id="aposSigImg" class="sig-img" src="${sigSrc}" alt="" onerror="this.onerror=null; this.src='${(rec.signatureData && rec.signatureData.startsWith('data:image/')) ? rec.signatureData : cleanFallbackSig}';">`;
+        const errFallback = (rec.signatureData && rec.signatureData.startsWith('data:image/')) ? rec.signatureData : cleanFallbackSig;
+        aposSigGraphic.innerHTML = `<img id="aposSigImg" class="sig-img" src="${escapeHtml(sigSrc)}" alt="" onerror="this.onerror=null; this.src='${escapeHtml(errFallback)}';">`;
       }
 
       // Live Scannable High-Definition QR Code linking to official verification endpoint
@@ -910,7 +917,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         const baseOrigin = (window.location.origin && !window.location.origin.includes('localhost') && !window.location.origin.includes('127.0.0.1') && !window.location.origin.startsWith('file'))
           ? window.location.origin
           : 'https://apostille-mofa-gov-pk-verify-attestation.vercel.app';
-        const qrUrl = `${baseOrigin}/index.html?doc=${encodeURIComponent(rec.docNumber)}&date=${encodeURIComponent(rec.issueDate)}`;
+        const qrUrl = `${baseOrigin}/index.html?doc=${encodeURIComponent(rec.docNumber || "")}&date=${encodeURIComponent(rec.issueDate || "")}`;
         try {
           if (typeof window.renderQRCodeSVG === "function") {
             aposQrCode.innerHTML = window.renderQRCodeSVG(qrUrl, 84, 4);
@@ -923,27 +930,31 @@ document.addEventListener("DOMContentLoaded", async () => {
         }
       }
 
-      // Attested PDF Attachment (Desktop embed & Mobile container)
-      let pdfUrl = (rec.pdfData && rec.pdfData.startsWith('data:application/pdf'))
-        ? rec.pdfData
-        : (rec.pdfUrl || (rec.pdfFileName ? (rec.pdfFileName.startsWith('/') ? rec.pdfFileName : `/uploads/${encodeURIComponent(rec.pdfFileName)}`) : ''));
-      if (!pdfUrl) {
+      // Attested PDF Attachment (Prefer HTTP /uploads/ URL; fallback to Blob URL from pdfData if needed)
+      const hasCustomPdf = !!(rec.pdfUrl || rec.pdfFileName || (rec.pdfData && rec.pdfData.startsWith('data:application/pdf')));
+      let pdfUrl = rec.pdfUrl || (rec.pdfFileName ? (rec.pdfFileName.startsWith('/') ? rec.pdfFileName : `/uploads/${encodeURIComponent(rec.pdfFileName)}`) : '');
+      const pdfDataFallback = (rec.pdfData && rec.pdfData.startsWith('data:application/pdf')) ? rec.pdfData : '';
+      if (!pdfUrl && pdfDataFallback) {
+        pdfUrl = pdfDataFallback;
+      }
+      if (!hasCustomPdf) {
         pdfUrl = (currentConfig?.certificateView?.defaultPdfUrl) || '/uploads/wLb2mwU18B98yhP5HgPkdE365DWUOhgJCl0djEsH.pdf';
       }
       const pdfName = rec.pdfFileName || currentConfig?.certificateView?.defaultPdfFileName || (rec.docNumber ? `${rec.docNumber}.pdf` : 'document.pdf');
 
       if (pdfUrl) {
-        if (pdfIframe) pdfIframe.src = `${pdfUrl}#toolbar=0`;
+        const displayUrl = pdfUrl.startsWith('data:') ? createPdfBlobUrl(pdfUrl) : pdfUrl;
+        if (pdfIframe) pdfIframe.src = `${displayUrl}#toolbar=0`;
         if (mobilePdfFilename) mobilePdfFilename.textContent = pdfName;
-        if (btnMobilePdfOpen) btnMobilePdfOpen.href = pdfUrl;
+        if (btnMobilePdfOpen) btnMobilePdfOpen.href = displayUrl;
         if (btnPdfDownload) {
-          btnPdfDownload.href = pdfUrl;
+          btnPdfDownload.href = displayUrl;
           btnPdfDownload.setAttribute("download", pdfName);
         }
 
         // Render interactive PDF via PDF.js with full working toolbar
         if (typeof loadAndRenderPdf === "function") {
-          loadAndRenderPdf(pdfUrl);
+          loadAndRenderPdf(displayUrl, pdfDataFallback, hasCustomPdf);
         }
       } else {
         if (pdfIframe) pdfIframe.src = "about:blank";
@@ -969,6 +980,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       if (resHash) resHash.textContent = rec.securityHash || "Verified";
     }
     else if (data.status === "EXPIRED" && data.record) {
+      resultCard.classList.remove("cert-page-view");
       statusBadge.style.display = "flex";
       statusBadge.classList.add("status-expired");
       statusTitle.textContent = `Document Certificate Expired on ${formatDateDisplay(data.record.expiryDate)}`;
@@ -983,10 +995,13 @@ document.addEventListener("DOMContentLoaded", async () => {
       if (resAuthority) resAuthority.textContent = data.record.issuingAuthority;
       if (resHash) resHash.textContent = data.record.securityHash || "Expired";
     }
-    else if (data.status === "REVOKED" && data.record) {
+    else if ((data.status === "REVOKED" || data.status === "SUSPENDED") && data.record) {
+      resultCard.classList.remove("cert-page-view");
       statusBadge.style.display = "flex";
       statusBadge.classList.add("status-revoked");
-      statusTitle.textContent = "Document Certificate Revoked / Cancelled";
+      statusTitle.textContent = data.status === "SUSPENDED"
+        ? "Document Certificate Suspended / Under Review"
+        : "Document Certificate Revoked / Cancelled";
 
       if (apostilleContainer) apostilleContainer.style.display = "none";
       if (attachedPdfSection) attachedPdfSection.style.display = "none";
@@ -995,14 +1010,17 @@ document.addEventListener("DOMContentLoaded", async () => {
       if (resDocType) resDocType.textContent = data.record.documentType;
       if (resApplicant) resApplicant.textContent = data.record.applicantName;
       if (resDate) resDate.textContent = formatDateDisplay(data.record.issueDate);
-      if (resAuthority) resAuthority.textContent = `${data.record.issuingAuthority} (Status: REVOKED)`;
-      if (resHash) resHash.textContent = data.record.notes || "Official cancellation on record.";
+      if (resAuthority) resAuthority.textContent = `${data.record.issuingAuthority} (Status: ${data.status})`;
+      if (resHash) resHash.textContent = data.record.notes || "Official status on record.";
     }
     else {
       // NOT_FOUND or DATE_MISMATCH
+      resultCard.classList.remove("cert-page-view");
       statusBadge.style.display = "flex";
       statusBadge.classList.add("status-invalid");
-      statusTitle.textContent = "Verification Failed — Record Not Found";
+      statusTitle.textContent = data.status === "DATE_MISMATCH"
+        ? "Verification Failed — Issue Date Mismatch"
+        : "Verification Failed — Record Not Found";
 
       if (apostilleContainer) apostilleContainer.style.display = "none";
       if (attachedPdfSection) attachedPdfSection.style.display = "none";
@@ -1021,13 +1039,14 @@ document.addEventListener("DOMContentLoaded", async () => {
       guideEl.style.display = "block";
       guideEl.innerHTML = `
         <p style="margin-bottom: 8px; font-weight: 600; color: #991b1b;">
-          ${data.message || "No official document matching this certificate number and issue date was found."}
+          ${escapeHtml(data.message || "No official document matching this certificate number and issue date was found.")}
         </p>
-        <p>Please double-check the printed details on your certificate, or contact the issuing authority desk.</p>
+        <p style="margin-bottom: 10px;">Please double-check the printed details on your certificate, or contact the issuing authority desk.</p>
+        <p><a href="index.html" style="color: #01411c; font-weight: 700; text-decoration: underline;">← Verify Another Certificate</a></p>
       `;
     }
 
-    // Clean up not found guidance if verified
+    // Clean up not found guidance if verified/expired/revoked/suspended
     if (data.status !== "NOT_FOUND" && data.status !== "DATE_MISMATCH") {
       const guideEl = document.getElementById("notFoundGuidance");
       if (guideEl) guideEl.style.display = "none";
@@ -1042,7 +1061,11 @@ document.addEventListener("DOMContentLoaded", async () => {
   function formatDateDisplay(dateStr) {
     if (!dateStr) return "N/A";
     try {
-      const d = new Date(dateStr);
+      const isoMatch = String(dateStr).trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      const d = isoMatch
+        ? new Date(Number(isoMatch[1]), Number(isoMatch[2]) - 1, Number(isoMatch[3]))
+        : new Date(dateStr);
+      if (isNaN(d.getTime())) return String(dateStr);
       return d.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
     } catch {
       return dateStr;
@@ -1115,6 +1138,25 @@ document.addEventListener("DOMContentLoaded", async () => {
   // =========================================================================
   let currentPdfDoc = null;
   let currentPdfUrl = '/uploads/wLb2mwU18B98yhP5HgPkdE365DWUOhgJCl0djEsH.pdf';
+  let activePdfBlobUrl = null;
+
+  function createPdfBlobUrl(dataUrl) {
+    if (!dataUrl || !dataUrl.startsWith('data:')) return dataUrl;
+    try {
+      const parts = dataUrl.split(',');
+      const bstr = atob(parts[1]);
+      const u8 = new Uint8Array(bstr.length);
+      for (let i = 0; i < bstr.length; i++) u8[i] = bstr.charCodeAt(i);
+      const blob = new Blob([u8], { type: 'application/pdf' });
+      if (activePdfBlobUrl) {
+        try { URL.revokeObjectURL(activePdfBlobUrl); } catch (_) {}
+      }
+      activePdfBlobUrl = URL.createObjectURL(blob);
+      return activePdfBlobUrl;
+    } catch {
+      return dataUrl;
+    }
+  }
   let pdfZoomLevel = 1.0;
   let pdfRotationDeg = 0;
   let isDrawMode = false;
@@ -1143,14 +1185,16 @@ document.addEventListener("DOMContentLoaded", async () => {
     pdfjsLib.GlobalWorkerOptions.workerSrc = '/js/pdf.worker.min.js';
   }
 
-  async function loadAndRenderPdf(url) {
+  async function loadAndRenderPdf(url, pdfDataFallback = '', hasCustomPdf = false) {
     if (!url) return;
     currentPdfUrl = url;
     const iframe = document.getElementById("pdfIframe");
     if (iframe) iframe.src = `${url}#toolbar=0`;
     if (btnPdfDownload) {
       btnPdfDownload.href = url;
-      btnPdfDownload.setAttribute("download", url.split("/").pop() || "document.pdf");
+      if (!url.startsWith('blob:') && !url.startsWith('data:')) {
+        btnPdfDownload.setAttribute("download", url.split("/").pop() || "document.pdf");
+      }
     }
     const btnMobileOpen = document.getElementById("btnMobilePdfOpen");
     if (btnMobileOpen) btnMobileOpen.href = url;
@@ -1179,21 +1223,31 @@ document.addEventListener("DOMContentLoaded", async () => {
       try {
         currentPdfDoc = await loadingTask.promise;
       } catch (firstErr) {
-        console.warn("[PDF.js] Primary PDF failed to load, falling back to verified document:", firstErr);
-        const fallbackUrl = (currentConfig?.certificateView?.defaultPdfUrl) || '/uploads/wLb2mwU18B98yhP5HgPkdE365DWUOhgJCl0djEsH.pdf';
-        if (url !== fallbackUrl) {
-          try {
-            loadingTask = pdfjsLib.getDocument({
-              url: fallbackUrl,
-              cMapUrl: 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/cmaps/',
-              cMapPacked: true
-            });
-            currentPdfDoc = await loadingTask.promise;
-          } catch (_) {
-            throw firstErr;
-          }
-        } else {
+        if (pdfDataFallback && pdfDataFallback.startsWith('data:application/pdf')) {
+          const blobUrl = createPdfBlobUrl(pdfDataFallback);
+          currentPdfUrl = blobUrl;
+          if (iframe) iframe.src = `${blobUrl}#toolbar=0`;
+          if (btnPdfDownload) btnPdfDownload.href = blobUrl;
+          if (btnMobileOpen) btnMobileOpen.href = blobUrl;
+          loadingTask = pdfjsLib.getDocument({
+            url: blobUrl,
+            cMapUrl: 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/cmaps/',
+            cMapPacked: true
+          });
+          currentPdfDoc = await loadingTask.promise;
+        } else if (!hasCustomPdf) {
+          console.warn("[PDF.js] Default PDF failed to load:", firstErr);
           throw firstErr;
+        } else {
+          console.warn("[PDF.js] Attached custom PDF could not be loaded:", firstErr);
+          if (pdfCanvasContainer) {
+            pdfCanvasContainer.innerHTML = `<div style="text-align: center; padding: 50px 20px; color: #64748b; font-family: inherit;">
+              <div style="font-size: 2.2rem; margin-bottom: 10px;">📄</div>
+              <h4 style="margin: 0 0 6px 0; color: #334155; font-size: 1rem;">Attached Document Unavailable</h4>
+              <p style="margin: 0; font-size: 0.85rem; max-width: 380px; margin: 0 auto;">The PDF document attached to this record could not be loaded from the server.</p>
+            </div>`;
+          }
+          return;
         }
       }
 
@@ -1517,7 +1571,6 @@ document.addEventListener("DOMContentLoaded", async () => {
   // =========================================================================
   // 6. INITIALIZE & CHECK QR QUERY PARAMETERS
   // =========================================================================
-  await loadPublishedConfig();
 
   // Pre-load default PDF into viewer only if no specific doc is being verified
   try {

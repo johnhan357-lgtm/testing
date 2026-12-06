@@ -17,7 +17,7 @@ const UPLOADS_DIR = path.join(ROOT_DIR, 'uploads');
 const HISTORY_DIR = path.join(DATA_DIR, 'config.history');
 
 // Ensure required directories exist (with serverless read-only guard)
-[DATA_DIR, UPLOADS_DIR, HISTORY_DIR].forEach(dir => {
+[DATA_DIR, UPLOADS_DIR, path.join(ROOT_DIR, 'public', 'uploads'), HISTORY_DIR].forEach(dir => {
   try {
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
   } catch (err) {
@@ -49,10 +49,19 @@ function saveUploadToStore(safeName, mimeType, fileData) {
   try {
     const store = getUploadsStore();
     const cleanB64 = fileData.includes(',') ? fileData.split(',')[1] : fileData;
+    const ext = path.extname(safeName).toLowerCase();
+    const resolvedMime = (mimeType && mimeType !== 'application/octet-stream')
+      ? mimeType
+      : (MIME_TYPES[ext] || mimeType || 'application/octet-stream');
+    const size = Buffer.from(cleanB64, 'base64').length;
+    const prev = store[safeName];
+    if (prev && prev.size === size && prev.data === cleanB64 && prev.mimeType === resolvedMime) {
+      return;
+    }
     store[safeName] = {
-      mimeType: mimeType || 'application/octet-stream',
+      mimeType: resolvedMime,
       data: cleanB64,
-      size: Buffer.from(cleanB64, 'base64').length,
+      size,
       updatedAt: new Date().toISOString()
     };
     atomicWriteJson(UPLOADS_STORE_FILE, store);
@@ -91,7 +100,12 @@ function getCloudConfig() {
 function saveCloudConfig(updates) {
   const current = getCloudConfig();
   const merged = { ...current, ...updates };
-  atomicWriteJson(CLOUD_CONFIG_FILE, merged);
+  const toDisk = { ...merged };
+  if (toDisk.githubToken === DEFAULT_CLOUD_CONFIG.githubToken) {
+    toDisk.githubToken = '';
+  }
+  atomicWriteJson(CLOUD_CONFIG_FILE, toDisk);
+  memoryStore.set(CLOUD_CONFIG_FILE, merged);
   return merged;
 }
 
@@ -120,83 +134,102 @@ function httpsRequest(options, postData = null) {
   });
 }
 
-// GitHub Auto-Commit to Git Repository (Makes data permanent across Vercel redeploys)
-async function commitRecordsToGitHub(records, commitMsg = "Auto-sync document records via Admin Portal") {
+let githubCommitQueue = Promise.resolve();
+function enqueueGitHubCommit(task) {
+  const next = githubCommitQueue.then(task, task);
+  githubCommitQueue = next.catch(() => {});
+  return next;
+}
+
+function computeGitBlobSha(contentBase64) {
+  const buf = Buffer.from(contentBase64, 'base64');
+  return crypto.createHash('sha1').update(`blob ${buf.length}\0`).update(buf).digest('hex');
+}
+
+async function commitFileToGitHub(repoFilePath, contentBase64, commitMsg, timeoutMs = 15000) {
   const cfg = getCloudConfig();
   if (!cfg.githubToken || !cfg.githubRepo) {
     return { success: false, reason: "GitHub Token or Repo not configured." };
   }
-
   const [owner, repo] = cfg.githubRepo.split('/');
   if (!owner || !repo) {
     return { success: false, reason: "Invalid repository format. Must be owner/repo." };
   }
-
-  const filePath = cfg.githubFilePath || "data/records.json";
   const branch = cfg.githubBranch || "main";
+  const encodedPath = repoFilePath.split('/').map(seg => encodeURIComponent(seg)).join('/');
 
-  try {
-    // 1. Get current file SHA from GitHub
-    const getOptions = {
-      hostname: 'api.github.com',
-      path: `/repos/${owner}/${repo}/contents/${filePath}?ref=${branch}`,
-      method: 'GET',
-      headers: {
-        'User-Agent': 'MOFA-Apostille-Portal',
-        'Authorization': `token ${cfg.githubToken}`,
-        'Accept': 'application/vnd.github.v3+json'
-      },
-      timeout: 10000
-    };
-
-    const getRes = await httpsRequest(getOptions);
-    let currentSha = null;
-    if (getRes.statusCode === 200 && getRes.body && getRes.body.sha) {
-      currentSha = getRes.body.sha;
-    }
-
-    // 2. Commit updated file to GitHub repo
-    const contentBase64 = Buffer.from(JSON.stringify(records, null, 2), 'utf8').toString('base64');
-    const putPayload = {
-      message: commitMsg,
-      content: contentBase64,
-      branch: branch
-    };
-    if (currentSha) {
-      putPayload.sha = currentSha;
-    }
-
-    const putOptions = {
-      hostname: 'api.github.com',
-      path: `/repos/${owner}/${repo}/contents/${filePath}`,
-      method: 'PUT',
-      headers: {
-        'User-Agent': 'MOFA-Apostille-Portal',
-        'Authorization': `token ${cfg.githubToken}`,
-        'Accept': 'application/vnd.github.v3+json',
-        'Content-Type': 'application/json'
-      },
-      timeout: 15000
-    };
-
-    const putRes = await httpsRequest(putOptions, putPayload);
-    if (putRes.statusCode === 200 || putRes.statusCode === 201) {
-      const commitSha = putRes.body?.commit?.sha || "ok";
-      saveCloudConfig({
-        lastSyncedAt: new Date().toISOString(),
-        lastSyncStatus: "success",
-        lastSyncMessage: `Committed ${records.length} records to GitHub (commit ${commitSha.substring(0, 7)})`
+  return enqueueGitHubCommit(async () => {
+    const localBlobSha = computeGitBlobSha(contentBase64);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const getRes = await httpsRequest({
+        hostname: 'api.github.com',
+        path: `/repos/${owner}/${repo}/contents/${encodedPath}?ref=${encodeURIComponent(branch)}`,
+        method: 'GET',
+        headers: {
+          'User-Agent': 'MOFA-Apostille-Portal',
+          'Authorization': `token ${cfg.githubToken}`,
+          'Accept': 'application/vnd.github.v3+json'
+        },
+        timeout: 10000
       });
-      return { success: true, commitSha };
-    } else {
+
+      const currentSha = (getRes.statusCode === 200 && getRes.body && getRes.body.sha) ? getRes.body.sha : null;
+      if (currentSha && currentSha === localBlobSha) {
+        return { success: true, skipped: true, commitSha: currentSha };
+      }
+
+      const putPayload = { message: commitMsg, content: contentBase64, branch };
+      if (currentSha) putPayload.sha = currentSha;
+
+      const putRes = await httpsRequest({
+        hostname: 'api.github.com',
+        path: `/repos/${owner}/${repo}/contents/${encodedPath}`,
+        method: 'PUT',
+        headers: {
+          'User-Agent': 'MOFA-Apostille-Portal',
+          'Authorization': `token ${cfg.githubToken}`,
+          'Accept': 'application/vnd.github.v3+json',
+          'Content-Type': 'application/json'
+        },
+        timeout: timeoutMs
+      }, putPayload);
+
+      if (putRes.statusCode === 200 || putRes.statusCode === 201) {
+        return { success: true, commitSha: putRes.body?.commit?.sha || "ok" };
+      }
+      if (putRes.statusCode === 409 && attempt === 0) {
+        continue; // SHA changed concurrently; refetch and retry once
+      }
       const errMsg = putRes.body?.message || `GitHub HTTP ${putRes.statusCode}`;
-      saveCloudConfig({
-        lastSyncedAt: new Date().toISOString(),
-        lastSyncStatus: "error",
-        lastSyncMessage: errMsg
-      });
       return { success: false, reason: errMsg };
     }
+    return { success: false, reason: "GitHub commit conflict after retry." };
+  });
+}
+
+// GitHub Auto-Commit to Git Repository (Makes data permanent across Vercel redeploys)
+async function commitRecordsToGitHub(records, commitMsg = "Auto-sync document records via Admin Portal") {
+  const cfg = getCloudConfig();
+  const filePath = cfg.githubFilePath || "data/records.json";
+  try {
+    const contentBase64 = Buffer.from(JSON.stringify(records, null, 2), 'utf8').toString('base64');
+    const result = await commitFileToGitHub(filePath, contentBase64, commitMsg, 15000);
+    if (result.success) {
+      if (!result.skipped) {
+        saveCloudConfig({
+          lastSyncedAt: new Date().toISOString(),
+          lastSyncStatus: "success",
+          lastSyncMessage: `Committed ${records.length} records to GitHub (commit ${result.commitSha.substring(0, 7)})`
+        });
+      }
+      return result;
+    }
+    saveCloudConfig({
+      lastSyncedAt: new Date().toISOString(),
+      lastSyncStatus: "error",
+      lastSyncMessage: result.reason
+    });
+    return result;
   } catch (err) {
     saveCloudConfig({
       lastSyncedAt: new Date().toISOString(),
@@ -287,8 +320,15 @@ async function fetchFromKV() {
   }
 }
 
+function shouldSkipCloudSync(req) {
+  if (process.env.DISABLE_CLOUD_SYNC === '1') return true;
+  if (req && req.headers && req.headers['x-skip-cloud-sync'] === '1') return true;
+  return false;
+}
+
 // Background Cloud Sync dispatcher
-function syncRecordsToCloud(records) {
+function syncRecordsToCloud(records, skip = false) {
+  if (skip) return;
   const cfg = getCloudConfig();
   if (cfg.kvRestApiUrl && cfg.kvRestApiToken) {
     syncToKV(records).catch(err => console.error('[KV Sync Error]:', err.message));
@@ -298,60 +338,18 @@ function syncRecordsToCloud(records) {
   }
 }
 
-// GitHub Auto-Commit for CMS published config
-
 // GitHub Auto-Commit for uploaded media / documents
-async function commitUploadFileToGitHub(fileName, fileData, mimeType = 'application/octet-stream') {
-  if (!fileName || !fileData) return { success: false };
+async function commitUploadFileToGitHub(fileName, fileData, mimeType = 'application/octet-stream', skip = false) {
+  if (skip || !fileName || !fileData) return { success: false };
   const cfg = getCloudConfig();
-  if (!cfg.githubToken || !cfg.githubRepo) return { success: false };
-  const [owner, repo] = cfg.githubRepo.split('/');
-  if (!owner || !repo) return { success: false };
+  if (!cfg.githubToken || !cfg.githubRepo || !cfg.autoCommit) return { success: false };
   const cleanB64 = fileData.includes(',') ? fileData.split(',')[1] : fileData;
-  const filePath = `public/uploads/${fileName}`;
-  const branch = cfg.githubBranch || "main";
-
   try {
-    let currentSha = null;
-    try {
-      const getRes = await httpsRequest({
-        hostname: 'api.github.com',
-        path: `/repos/${owner}/${repo}/contents/${filePath}?ref=${branch}`,
-        method: 'GET',
-        headers: {
-          'User-Agent': 'MOFA-Apostille-Portal',
-          'Authorization': `token ${cfg.githubToken}`,
-          'Accept': 'application/vnd.github.v3+json'
-        },
-        timeout: 10000
-      });
-      if (getRes.statusCode === 200 && getRes.body?.sha) {
-        currentSha = getRes.body.sha;
-      }
-    } catch (_) {}
-
-    const putPayload = {
-      message: `Upload ${fileName} via Admin Portal`,
-      content: cleanB64,
-      branch: branch
-    };
-    if (currentSha) putPayload.sha = currentSha;
-
-    const putRes = await httpsRequest({
-      hostname: 'api.github.com',
-      path: `/repos/${owner}/${repo}/contents/${filePath}`,
-      method: 'PUT',
-      headers: {
-        'User-Agent': 'MOFA-Apostille-Portal',
-        'Authorization': `token ${cfg.githubToken}`,
-        'Accept': 'application/vnd.github.v3+json',
-        'Content-Type': 'application/json'
-      },
-      timeout: 20000
-    }, putPayload);
-
-    console.log(`[GitHub Upload] ${fileName} committed with status ${putRes.statusCode}`);
-    return { success: putRes.statusCode === 200 || putRes.statusCode === 201 };
+    const res = await commitFileToGitHub(`public/uploads/${fileName}`, cleanB64, `Upload ${fileName} via Admin Portal`, 20000);
+    if (!res.skipped) {
+      console.log(`[GitHub Upload] ${fileName} committed: ${res.success}`);
+    }
+    return res;
   } catch (err) {
     console.warn(`[GitHub Upload Error] ${fileName}:`, err.message);
     return { success: false, reason: err.message };
@@ -359,51 +357,9 @@ async function commitUploadFileToGitHub(fileName, fileData, mimeType = 'applicat
 }
 
 async function commitConfigFileToGitHub(config, commitMsg = "Auto-sync published CMS configuration") {
-  const cfg = getCloudConfig();
-  if (!cfg.githubToken || !cfg.githubRepo) return { success: false };
-
-  const [owner, repo] = cfg.githubRepo.split('/');
-  if (!owner || !repo) return { success: false };
-
-  const filePath = "data/config.published.json";
-  const branch = cfg.githubBranch || "main";
-
   try {
-    const getOptions = {
-      hostname: 'api.github.com',
-      path: `/repos/${owner}/${repo}/contents/${filePath}?ref=${branch}`,
-      method: 'GET',
-      headers: {
-        'User-Agent': 'MOFA-Apostille-Portal',
-        'Authorization': `token ${cfg.githubToken}`,
-        'Accept': 'application/vnd.github.v3+json'
-      },
-      timeout: 10000
-    };
-    const getRes = await httpsRequest(getOptions);
-    let currentSha = null;
-    if (getRes.statusCode === 200 && getRes.body && getRes.body.sha) {
-      currentSha = getRes.body.sha;
-    }
-
     const contentBase64 = Buffer.from(JSON.stringify(config, null, 2), 'utf8').toString('base64');
-    const putPayload = { message: commitMsg, content: contentBase64, branch: branch };
-    if (currentSha) putPayload.sha = currentSha;
-
-    const putOptions = {
-      hostname: 'api.github.com',
-      path: `/repos/${owner}/${repo}/contents/${filePath}`,
-      method: 'PUT',
-      headers: {
-        'User-Agent': 'MOFA-Apostille-Portal',
-        'Authorization': `token ${cfg.githubToken}`,
-        'Accept': 'application/vnd.github.v3+json',
-        'Content-Type': 'application/json'
-      },
-      timeout: 15000
-    };
-    const putRes = await httpsRequest(putOptions, putPayload);
-    return { success: putRes.statusCode === 200 || putRes.statusCode === 201 };
+    return await commitFileToGitHub("data/config.published.json", contentBase64, commitMsg, 15000);
   } catch (err) {
     return { success: false, reason: err.message };
   }
@@ -486,7 +442,8 @@ async function fetchConfigFromKV() {
   }
 }
 
-function syncConfigToCloud(config) {
+function syncConfigToCloud(config, skip = false) {
+  if (skip) return;
   const cfg = getCloudConfig();
   if (cfg.kvRestApiUrl && cfg.kvRestApiToken) {
     syncConfigToKV(config).catch(err => console.error('[KV Config Sync Error]:', err.message));
@@ -503,16 +460,26 @@ function normalizeDate(str) {
   const parts = clean.split(/[-/]/);
   if (parts.length === 3) {
     if (parts[0].length === 4) {
-      const y = parts[0];
-      const m = String(parts[1]).padStart(2, '0');
-      const d = String(parts[2]).padStart(2, '0');
-      return `${y}-${m}-${d}`;
+      return `${parts[0]}-${String(parts[1]).padStart(2, '0')}-${String(parts[2]).padStart(2, '0')}`;
+    }
+    if (parts[2].length === 4) {
+      const a = parseInt(parts[0], 10);
+      const b = parseInt(parts[1], 10);
+      if (!isNaN(a) && !isNaN(b)) {
+        // Prefer DD-MM-YYYY unless second token > 12
+        const day = b > 12 ? b : a;
+        const month = b > 12 ? a : b;
+        return `${parts[2]}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+      }
     }
   }
   try {
     const d = new Date(clean);
     if (!isNaN(d.getTime())) {
-      return d.toISOString().split('T')[0];
+      const y = d.getFullYear();
+      const m = String(d.getMonth() + 1).padStart(2, '0');
+      const day = String(d.getDate()).padStart(2, '0');
+      return `${y}-${m}-${day}`;
     }
   } catch {}
   return clean;
@@ -526,16 +493,21 @@ async function ensureCloudSync() {
     const kvRecords = await fetchFromKV();
     if (kvRecords && Array.isArray(kvRecords) && kvRecords.length > 0) {
       const diskRecords = readJsonSafe(RECORDS_FILE, []);
-      if (kvRecords.length >= diskRecords.length) {
+      if (kvRecords.length > diskRecords.length) {
         atomicWriteJson(RECORDS_FILE, kvRecords);
         console.log(`[Cloud Persistence] Restored ${kvRecords.length} records from Upstash KV.`);
       }
     }
     const kvConfig = await fetchConfigFromKV();
     if (kvConfig && kvConfig.branding) {
-      atomicWriteJson(PUBLISHED_CONFIG_FILE, kvConfig);
-      atomicWriteJson(DRAFT_CONFIG_FILE, kvConfig);
-      console.log('[Cloud Persistence] Restored published config from Upstash KV.');
+      const diskConfig = readJsonSafe(PUBLISHED_CONFIG_FILE, {});
+      const kvVer = kvConfig.metadata?.version || 0;
+      const diskVer = diskConfig.metadata?.version || 0;
+      if (kvVer > diskVer) {
+        atomicWriteJson(PUBLISHED_CONFIG_FILE, kvConfig);
+        atomicWriteJson(DRAFT_CONFIG_FILE, kvConfig);
+        console.log('[Cloud Persistence] Restored published config from Upstash KV.');
+      }
     }
   } catch (err) {
     console.warn('[Cloud Persistence] Cloud sync check error:', err.message);
@@ -743,8 +715,13 @@ function hashPassword(password, salt = crypto.randomBytes(16).toString('hex')) {
 }
 
 function verifyPassword(password, salt, storedHash) {
-  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
-  return crypto.timingSafeEqual(Buffer.from(hash, 'hex'), Buffer.from(storedHash, 'hex'));
+  if (typeof password !== 'string' || typeof salt !== 'string' || typeof storedHash !== 'string' || !password) {
+    return false;
+  }
+  const hashBuf = Buffer.from(crypto.scryptSync(password, salt, 64).toString('hex'), 'hex');
+  const storedBuf = Buffer.from(storedHash, 'hex');
+  if (hashBuf.length !== storedBuf.length) return false;
+  return crypto.timingSafeEqual(hashBuf, storedBuf);
 }
 
 // Initialize Auth Store (Default credentials: admin / admin123)
@@ -961,7 +938,7 @@ function parseBody(req) {
     let body = '';
     req.on('data', chunk => {
       body += chunk;
-      if (body.length > 10 * 1024 * 1024) { // 10MB limit
+      if (body.length > 16 * 1024 * 1024) { // 16MB limit (accommodates 10MB base64 payloads)
         req.destroy();
         reject(new Error('Payload too large'));
       }
@@ -1024,14 +1001,32 @@ const MIME_TYPES = {
 };
 
 async function requestHandler(req, res) {
+  try {
+    return await handleRequestInner(req, res);
+  } catch (err) {
+    console.error('[Unhandled Request Error]:', err);
+    if (!res.headersSent) {
+      const status = (err && err.message === 'Payload too large') ? 413 : 500;
+      return sendJson(res, status, {
+        success: false,
+        message: status === 413 ? 'Payload too large (max 16MB).' : 'Internal server error.'
+      });
+    }
+  }
+}
+
+async function handleRequestInner(req, res) {
   // Ensure cloud persistence data is checked on cold start
   await ensureCloudSync();
 
+  const skipCloudSync = shouldSkipCloudSync(req);
+
   // Resolve effective request path (handles local, Vercel rewrites, and catch-all routes)
-  let effectiveUrl = req.headers['x-matched-path'] || req.headers['x-vercel-matched-path'] || req.url;
-  const tempUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  const rawReqUrl = req.url || '/';
+  const tempUrl = new URL(rawReqUrl, `http://${req.headers.host || 'localhost'}`);
+  let effectiveUrl = rawReqUrl;
   if (tempUrl.searchParams.has('__route')) {
-    effectiveUrl = tempUrl.searchParams.get('__route');
+    effectiveUrl = tempUrl.searchParams.get('__route') || '/';
     tempUrl.searchParams.delete('__route');
     const remaining = tempUrl.searchParams.toString();
     if (remaining) {
@@ -1041,9 +1036,8 @@ async function requestHandler(req, res) {
 
   const parsedUrl = new URL(effectiveUrl, `http://${req.headers.host || 'localhost'}`);
   // Also preserve query parameters from req.url
-  if (req.url && req.url.includes('?')) {
-    const origQuery = new URL(req.url, `http://${req.headers.host || 'localhost'}`).searchParams;
-    for (const [k, v] of origQuery.entries()) {
+  if (rawReqUrl.includes('?')) {
+    for (const [k, v] of tempUrl.searchParams.entries()) {
       if (k !== '__route' && !parsedUrl.searchParams.has(k)) {
         parsedUrl.searchParams.set(k, v);
       }
@@ -1058,7 +1052,7 @@ async function requestHandler(req, res) {
     res.writeHead(204, {
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization'
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Skip-Cloud-Sync'
     });
     return res.end();
   }
@@ -1066,6 +1060,17 @@ async function requestHandler(req, res) {
   // =========================================================================
   // PUBLIC APIS
   // =========================================================================
+
+  // 0. Health Check Endpoint
+  if (pathname === '/api/health' && method === 'GET') {
+    const records = readJsonSafe(RECORDS_FILE, []);
+    return sendJson(res, 200, {
+      status: 'ok',
+      mode: IS_SERVERLESS ? 'serverless' : 'local',
+      recordsCount: Array.isArray(records) ? records.length : 0,
+      timestamp: new Date().toISOString()
+    });
+  }
 
   // 1. Get Live Published Configuration (Public only ever sees published)
   if (pathname === '/api/public/config' && method === 'GET') {
@@ -1105,7 +1110,7 @@ async function requestHandler(req, res) {
         };
         records.unshift(match);
         atomicWriteJson(RECORDS_FILE, records);
-        syncRecordsToCloud(records);
+        syncRecordsToCloud(records, skipCloudSync);
         if (backupRecord.signatureData && backupRecord.signatureUrl) {
           saveUploadToStore(path.basename(backupRecord.signatureUrl), 'image/png', backupRecord.signatureData);
         }
@@ -1139,7 +1144,7 @@ async function requestHandler(req, res) {
       if (currentStatus === "VERIFIED" && match.expiryDate) {
         const now = new Date();
         const expiry = new Date(match.expiryDate);
-        if (now > expiry) {
+        if (!isNaN(expiry.getTime()) && now > expiry) {
           currentStatus = "EXPIRED";
         }
       }
@@ -1188,10 +1193,12 @@ async function requestHandler(req, res) {
   // =========================================================================
   if (pathname === '/api/admin/login' && method === 'POST') {
     try {
-      const { username, password } = await parseBody(req);
+      const body = await parseBody(req);
+      const username = (body && typeof body.username === 'string') ? body.username.trim() : '';
+      const password = (body && typeof body.password === 'string') ? body.password : '';
       const auth = getAuthData();
 
-      if (!auth || auth.username !== username || !verifyPassword(password, auth.salt, auth.hash)) {
+      if (!username || !password || !auth || auth.username !== username || !verifyPassword(password, auth.salt, auth.hash)) {
         return sendJson(res, 401, { success: false, message: "Invalid administrator username or password." });
       }
 
@@ -1209,11 +1216,20 @@ async function requestHandler(req, res) {
   }
 
   if (pathname === '/api/admin/logout' && method === 'POST') {
+    let removed = false;
     const authHeader = req.headers['authorization'];
     if (authHeader && authHeader.startsWith('Bearer ')) {
       activeSessions.delete(authHeader.substring(7));
-      persistSessions();
+      removed = true;
     }
+    if (req.headers.cookie) {
+      const match = req.headers.cookie.match(/(?:^|;\s*)admin_session=([^;]+)/);
+      if (match) {
+        activeSessions.delete(decodeURIComponent(match[1]));
+        removed = true;
+      }
+    }
+    if (removed) persistSessions();
     res.writeHead(200, {
       'Content-Type': 'application/json',
       'Set-Cookie': `admin_session=; Path=/; HttpOnly; Max-Age=0`
@@ -1231,24 +1247,30 @@ async function requestHandler(req, res) {
     const session = authenticateAdmin(req);
     if (!session) return sendJson(res, 401, { message: "Unauthorized." });
 
-    const { currentPassword, newPassword } = await parseBody(req);
-    const auth = getAuthData();
+    try {
+      const body = await parseBody(req);
+      const currentPassword = (body && typeof body.currentPassword === 'string') ? body.currentPassword : '';
+      const newPassword = (body && typeof body.newPassword === 'string') ? body.newPassword : '';
+      const auth = getAuthData();
 
-    if (!verifyPassword(currentPassword, auth.salt, auth.hash)) {
-      return sendJson(res, 400, { success: false, message: "Current password is incorrect." });
+      if (!verifyPassword(currentPassword, auth.salt, auth.hash)) {
+        return sendJson(res, 400, { success: false, message: "Current password is incorrect." });
+      }
+
+      if (!newPassword || newPassword.length < 6) {
+        return sendJson(res, 400, { success: false, message: "New password must be at least 6 characters long." });
+      }
+
+      const { hash, salt } = hashPassword(newPassword);
+      auth.hash = hash;
+      auth.salt = salt;
+      auth.updatedAt = new Date().toISOString();
+      atomicWriteJson(AUTH_FILE, auth);
+
+      return sendJson(res, 200, { success: true, message: "Password updated successfully." });
+    } catch (err) {
+      return sendJson(res, 500, { success: false, message: "Failed to change password." });
     }
-
-    if (!newPassword || newPassword.length < 6) {
-      return sendJson(res, 400, { success: false, message: "New password must be at least 6 characters long." });
-    }
-
-    const { hash, salt } = hashPassword(newPassword);
-    auth.hash = hash;
-    auth.salt = salt;
-    auth.updatedAt = new Date().toISOString();
-    atomicWriteJson(AUTH_FILE, auth);
-
-    return sendJson(res, 200, { success: true, message: "Password updated successfully." });
   }
 
   // =========================================================================
@@ -1318,6 +1340,9 @@ async function requestHandler(req, res) {
         if (newDraft && newDraft.config && newDraft.config.branding) {
           newDraft = newDraft.config;
         }
+        if (!newDraft || typeof newDraft !== 'object' || !newDraft.branding) {
+          return sendJson(res, 400, { success: false, message: "Invalid draft configuration payload." });
+        }
         newDraft.metadata = {
           ...newDraft.metadata,
           lastSavedAt: new Date().toISOString()
@@ -1369,7 +1394,7 @@ async function requestHandler(req, res) {
         atomicWriteJson(PUBLISHED_CONFIG_FILE, publishedData);
         // Also sync draft metadata
         atomicWriteJson(DRAFT_CONFIG_FILE, publishedData);
-        syncConfigToCloud(publishedData);
+        syncConfigToCloud(publishedData, skipCloudSync);
 
         return sendJson(res, 200, {
           success: true,
@@ -1390,33 +1415,55 @@ async function requestHandler(req, res) {
       return sendJson(res, 200, { success: true, message: "Draft discarded. Reset to live version." });
     }
 
+    const getHistorySnapshots = () => {
+      const found = new Map();
+      const dirs = IS_SERVERLESS ? [HISTORY_DIR, '/tmp'] : [HISTORY_DIR];
+      dirs.forEach(dir => {
+        try {
+          if (fs.existsSync(dir)) {
+            fs.readdirSync(dir)
+              .filter(f => /^config_\d+\.json$/.test(f))
+              .forEach(f => {
+                if (!found.has(f)) found.set(f, path.join(dir, f));
+              });
+          }
+        } catch (_) {}
+      });
+      return Array.from(found.entries())
+        .sort((a, b) => b[0].localeCompare(a[0]))
+        .slice(0, 10);
+    };
+
     // List rollback history snapshots
     if (pathname === '/api/admin/config/history' && method === 'GET') {
-      const files = fs.readdirSync(HISTORY_DIR)
-        .filter(f => f.endsWith('.json'))
-        .sort()
-        .reverse()
-        .slice(0, 10);
-      return sendJson(res, 200, files);
+      return sendJson(res, 200, getHistorySnapshots().map(([name]) => name));
     }
 
     // Rollback to previous version
     if (pathname === '/api/admin/config/rollback' && method === 'POST') {
-      const { snapshot } = await parseBody(req);
+      const body = await parseBody(req);
+      const snapshot = body && body.snapshot;
       let targetFile = null;
 
       if (snapshot) {
-        targetFile = path.join(HISTORY_DIR, path.basename(snapshot));
+        const base = path.basename(String(snapshot));
+        const candidate = path.join(HISTORY_DIR, base);
+        const tmpCandidate = IS_SERVERLESS ? path.join('/tmp', base) : null;
+        if (fs.existsSync(candidate)) targetFile = candidate;
+        else if (tmpCandidate && fs.existsSync(tmpCandidate)) targetFile = tmpCandidate;
       } else {
-        const files = fs.readdirSync(HISTORY_DIR).filter(f => f.endsWith('.json')).sort().reverse();
-        if (files.length > 0) targetFile = path.join(HISTORY_DIR, files[0]);
+        const snaps = getHistorySnapshots();
+        if (snaps.length > 0) targetFile = snaps[0][1];
       }
 
       if (!targetFile || !fs.existsSync(targetFile)) {
         return sendJson(res, 404, { success: false, message: "No rollback snapshot found." });
       }
 
-      const rollbackData = readJsonSafe(targetFile);
+      const rollbackData = readJsonSafe(targetFile, null);
+      if (!rollbackData || !rollbackData.branding) {
+        return sendJson(res, 400, { success: false, message: "Selected rollback snapshot is invalid." });
+      }
       rollbackData.metadata = {
         ...rollbackData.metadata,
         lastPublishedAt: new Date().toISOString(),
@@ -1425,6 +1472,7 @@ async function requestHandler(req, res) {
 
       atomicWriteJson(PUBLISHED_CONFIG_FILE, rollbackData);
       atomicWriteJson(DRAFT_CONFIG_FILE, rollbackData);
+      syncConfigToCloud(rollbackData, skipCloudSync);
 
       return sendJson(res, 200, { success: true, message: "Successfully rolled back to previous published version." });
     }
@@ -1485,8 +1533,17 @@ async function requestHandler(req, res) {
         });
 
         const finalRecords = Array.from(mergedMap.values());
+        finalRecords.forEach(r => {
+          if (r.signatureData && r.signatureUrl) {
+            saveUploadToStore(path.basename(r.signatureUrl), 'image/png', r.signatureData);
+          }
+          if (r.pdfData && (r.pdfUrl || r.pdfFileName)) {
+            const pdfName = r.pdfUrl ? path.basename(r.pdfUrl) : r.pdfFileName;
+            saveUploadToStore(pdfName, 'application/pdf', r.pdfData);
+          }
+        });
         atomicWriteJson(RECORDS_FILE, finalRecords);
-        syncRecordsToCloud(finalRecords);
+        syncRecordsToCloud(finalRecords, skipCloudSync);
 
         return sendJson(res, 200, {
           success: true,
@@ -1508,9 +1565,11 @@ async function requestHandler(req, res) {
       let filtered = records;
       if (q) {
         filtered = filtered.filter(r =>
-          r.docNumber.toLowerCase().includes(q) ||
-          r.applicantName.toLowerCase().includes(q) ||
-          r.documentType.toLowerCase().includes(q)
+          (r.docNumber || '').toLowerCase().includes(q) ||
+          (r.applicantName || '').toLowerCase().includes(q) ||
+          (r.documentType || '').toLowerCase().includes(q) ||
+          (r.documentCategory || '').toLowerCase().includes(q) ||
+          (r.sealOf || '').toLowerCase().includes(q)
         );
       }
       if (status && status !== 'ALL') {
@@ -1523,7 +1582,7 @@ async function requestHandler(req, res) {
     // POST /api/admin/records (Create)
     if (pathname === '/api/admin/records' && method === 'POST') {
       const data = await parseBody(req);
-      if (!data.docNumber || !data.applicantName || !data.issueDate) {
+      if (!data || typeof data !== 'object' || !data.docNumber || !data.applicantName || !data.issueDate) {
         return sendJson(res, 400, { success: false, message: "Document Number, Applicant Name, and Issue Date are required." });
       }
 
@@ -1543,8 +1602,8 @@ async function requestHandler(req, res) {
         capacity: data.capacity ? data.capacity.trim() : "Registrar",
         sealOf: data.sealOf ? data.sealOf.trim() : "Preston University",
         issuePlace: data.issuePlace ? data.issuePlace.trim() : "Lahore Pakistan",
-        issueDate: data.issueDate.trim(),
-        expiryDate: data.expiryDate ? data.expiryDate.trim() : "",
+        issueDate: normalizeDate(data.issueDate),
+        expiryDate: data.expiryDate ? normalizeDate(data.expiryDate) : "",
         issuingAuthority: data.issuingAuthority ? data.issuingAuthority.trim() : "Ministry of Foreign Affairs",
         signatoryOfficer: data.signatoryOfficer ? data.signatoryOfficer.trim() : "Ali Faraz",
         signatureUrl: data.signatureUrl ? data.signatureUrl.trim() : "/uploads/signature_ali_faraz_clean.png",
@@ -1568,23 +1627,23 @@ async function requestHandler(req, res) {
       if (newRecord.pdfData) {
         const safePdfName = newRecord.pdfUrl ? path.basename(newRecord.pdfUrl) : (newRecord.pdfFileName || `${newRecord.docNumber}.pdf`);
         saveUploadToStore(safePdfName, 'application/pdf', newRecord.pdfData);
-        commitUploadFileToGitHub(safePdfName, newRecord.pdfData, 'application/pdf').catch(e => console.warn('[Async Git Commit Error]:', e.message));
-        if (newRecord.pdfFileName && newRecord.pdfFileName !== safePdfName) {
-          commitUploadFileToGitHub(newRecord.pdfFileName, newRecord.pdfData, 'application/pdf').catch(e => console.warn('[Async Git Commit Error]:', e.message));
-        }
+        commitUploadFileToGitHub(safePdfName, newRecord.pdfData, 'application/pdf', skipCloudSync).catch(e => console.warn('[Async Git Commit Error]:', e.message));
       }
 
       records.unshift(newRecord);
       atomicWriteJson(RECORDS_FILE, records);
-      syncRecordsToCloud(records);
+      syncRecordsToCloud(records, skipCloudSync);
       return sendJson(res, 201, { success: true, record: newRecord });
     }
 
     // PUT /api/admin/records (or /api/admin/records/:id) - Resilient Update & Upsert
-    const matchPut = pathname.match(/^\/api\/admin\/records(?:\/([a-zA-Z0-9_-]+))?$/);
+    const matchPut = pathname.match(/^\/api\/admin\/records(?:\/([^/]+))?$/);
     if (matchPut && method === 'PUT') {
-      const recId = matchPut[1];
+      const recId = matchPut[1] ? decodeURIComponent(matchPut[1]) : undefined;
       const data = await parseBody(req);
+      if (!data || typeof data !== 'object') {
+        return sendJson(res, 400, { success: false, message: "Invalid JSON payload." });
+      }
 
       // Multi-layer lookup:
       // 1. By ID if recId is provided and not literal "undefined"/"null"
@@ -1649,15 +1708,12 @@ async function requestHandler(req, res) {
         if (newRecord.pdfData) {
           const safePdfName = newRecord.pdfUrl ? path.basename(newRecord.pdfUrl) : (newRecord.pdfFileName || `${newRecord.docNumber}.pdf`);
           saveUploadToStore(safePdfName, 'application/pdf', newRecord.pdfData);
-          commitUploadFileToGitHub(safePdfName, newRecord.pdfData, 'application/pdf').catch(e => console.warn('[Async Git Commit Error]:', e.message));
-          if (newRecord.pdfFileName && newRecord.pdfFileName !== safePdfName) {
-            commitUploadFileToGitHub(newRecord.pdfFileName, newRecord.pdfData, 'application/pdf').catch(e => console.warn('[Async Git Commit Error]:', e.message));
-          }
+          commitUploadFileToGitHub(safePdfName, newRecord.pdfData, 'application/pdf', skipCloudSync).catch(e => console.warn('[Async Git Commit Error]:', e.message));
         }
 
         records.unshift(newRecord);
         atomicWriteJson(RECORDS_FILE, records);
-        syncRecordsToCloud(records);
+        syncRecordsToCloud(records, skipCloudSync);
         return sendJson(res, 200, { success: true, record: newRecord, upserted: true });
       }
 
@@ -1704,27 +1760,24 @@ async function requestHandler(req, res) {
       if (records[index].pdfData) {
         const safePdfName = records[index].pdfUrl ? path.basename(records[index].pdfUrl) : (records[index].pdfFileName || `${records[index].docNumber}.pdf`);
         saveUploadToStore(safePdfName, 'application/pdf', records[index].pdfData);
-        commitUploadFileToGitHub(safePdfName, records[index].pdfData, 'application/pdf').catch(e => console.warn('[Async Git Commit Error]:', e.message));
-        if (records[index].pdfFileName && records[index].pdfFileName !== safePdfName) {
-          commitUploadFileToGitHub(records[index].pdfFileName, records[index].pdfData, 'application/pdf').catch(e => console.warn('[Async Git Commit Error]:', e.message));
-        }
+        commitUploadFileToGitHub(safePdfName, records[index].pdfData, 'application/pdf', skipCloudSync).catch(e => console.warn('[Async Git Commit Error]:', e.message));
       }
 
       atomicWriteJson(RECORDS_FILE, records);
-      syncRecordsToCloud(records);
+      syncRecordsToCloud(records, skipCloudSync);
       return sendJson(res, 200, { success: true, record: records[index] });
     }
 
     // DELETE /api/admin/records/:id
-    const matchDel = pathname.match(/^\/api\/admin\/records\/([a-zA-Z0-9_-]+)$/);
+    const matchDel = pathname.match(/^\/api\/admin\/records\/([^/]+)$/);
     if (matchDel && method === 'DELETE') {
-      const recId = matchDel[1];
+      const recId = decodeURIComponent(matchDel[1]);
       let newRecords = records.filter(r => r.id !== recId);
       if (newRecords.length === records.length && recId && recId !== 'undefined' && recId !== 'null') {
         newRecords = records.filter(r => r.docNumber && r.docNumber.toUpperCase() !== recId.toUpperCase());
       }
       atomicWriteJson(RECORDS_FILE, newRecords);
-      syncRecordsToCloud(newRecords);
+      syncRecordsToCloud(newRecords, skipCloudSync);
       return sendJson(res, 200, { success: true, message: "Record deleted successfully." });
     }
   }
@@ -1823,22 +1876,22 @@ async function requestHandler(req, res) {
         return sendJson(res, 400, { success: false, message: "fileData (base64) and fileName are required." });
       }
 
-      // Extract base64 payload
-      const matches = data.fileData.match(/^data:([A-Za-z-+\/]+);base64,(.+)$/);
-      let buffer, mimeType;
-      if (matches) {
-        mimeType = matches[1];
-        buffer = Buffer.from(matches[2], 'base64');
-      } else {
-        buffer = Buffer.from(data.fileData, 'base64');
-        mimeType = 'application/octet-stream';
-      }
-
-      // Validate allowed extensions and MIME types
+      // Validate allowed extensions first
       const allowedExts = ['.png', '.jpg', '.jpeg', '.svg', '.webp', '.pdf'];
       const ext = path.extname(data.fileName).toLowerCase();
       if (!allowedExts.includes(ext)) {
         return sendJson(res, 400, { success: false, message: "Invalid file type. Allowed: PNG, JPG, JPEG, SVG, WEBP, PDF." });
+      }
+
+      // Extract base64 payload safely (handles extra MIME params like charset=utf-8)
+      const matches = data.fileData.match(/^data:([^;]+)(?:;[^;]*)?;base64,([\s\S]+)$/);
+      let buffer, mimeType;
+      if (matches) {
+        mimeType = matches[1].trim();
+        buffer = Buffer.from(matches[2].replace(/\s+/g, ''), 'base64');
+      } else {
+        buffer = Buffer.from(data.fileData.replace(/\s+/g, ''), 'base64');
+        mimeType = MIME_TYPES[ext] || 'application/octet-stream';
       }
 
       // Max size: 10MB
@@ -1848,14 +1901,18 @@ async function requestHandler(req, res) {
 
       const isSignature = data.fileType === 'signature' || data.type === 'signature' || (data.fileName && data.fileName.toLowerCase().includes('sig'));
       const prefix = ext === '.pdf' ? 'doc_' : (isSignature ? 'sig_' : 'logo_');
-      const safeName = `${prefix}${Date.now()}${ext}`;
+      let safeName = `${prefix}${Date.now()}${ext}`;
+      while (fs.existsSync(path.join(UPLOADS_DIR, safeName)) || fs.existsSync(path.join(ROOT_DIR, 'public', 'uploads', safeName))) {
+        safeName = `${prefix}${Date.now()}_${Math.random().toString(36).substring(2, 5)}${ext}`;
+      }
       const destPath = path.join(UPLOADS_DIR, safeName);
       let fileUrl = `/uploads/${safeName}`;
       try {
         fs.writeFileSync(destPath, buffer);
         try {
-          const pubDestPath = path.join(ROOT_DIR, 'public', 'uploads', safeName);
-          fs.writeFileSync(pubDestPath, buffer);
+          const pubUploadsDir = path.join(ROOT_DIR, 'public', 'uploads');
+          if (!fs.existsSync(pubUploadsDir)) fs.mkdirSync(pubUploadsDir, { recursive: true });
+          fs.writeFileSync(path.join(pubUploadsDir, safeName), buffer);
         } catch (pubErr) {}
       } catch (fsErr) {
         // Safe fallback for serverless read-only filesystems (e.g. Vercel)
@@ -1867,7 +1924,7 @@ async function requestHandler(req, res) {
       }
 
       saveUploadToStore(safeName, mimeType, data.fileData);
-      commitUploadFileToGitHub(safeName, data.fileData, mimeType).catch(e => console.warn('[Async Upload Git Commit Error]:', e.message));
+      commitUploadFileToGitHub(safeName, data.fileData, mimeType, skipCloudSync).catch(e => console.warn('[Async Upload Git Commit Error]:', e.message));
 
       return sendJson(res, 200, {
         success: true,
@@ -1943,72 +2000,93 @@ async function requestHandler(req, res) {
       }
       const rSigBase = r.signatureUrl ? path.basename(r.signatureUrl) : '';
       if ((rSigBase === baseName || rSigBase === rawBaseName) && r.signatureData) {
-        saveUploadToStore(baseName, 'image/png', r.signatureData);
+        const sigMimeMatch = r.signatureData.match(/^data:([^;]+);base64,/);
+        const sigMime = sigMimeMatch ? sigMimeMatch[1] : (MIME_TYPES[ext] || 'image/png');
+        saveUploadToStore(baseName, sigMime, r.signatureData);
         const cleanB64 = r.signatureData.includes(',') ? r.signatureData.split(',')[1] : r.signatureData;
         const buf = Buffer.from(cleanB64, 'base64');
         try { if (IS_SERVERLESS) fs.writeFileSync(tmpUploadPath, buf); } catch (_) {}
-        res.writeHead(200, { 'Content-Type': 'image/png' });
+        res.writeHead(200, { 'Content-Type': sigMime });
         return res.end(buf);
       }
     }
 
-    // 5. On-Demand Fetch from GitHub Repository Contents API
+    // 5. On-Demand Fetch from GitHub Repository Contents API (public/uploads then uploads)
     const cfg = getCloudConfig();
     if (cfg.githubToken && cfg.githubRepo) {
       const [owner, repo] = cfg.githubRepo.split('/');
       const branch = cfg.githubBranch || 'main';
-      try {
-        const ghRes = await httpsRequest({
-          hostname: 'api.github.com',
-          path: `/repos/${owner}/${repo}/contents/public/uploads/${encodeURIComponent(baseName)}?ref=${branch}`,
-          method: 'GET',
-          headers: {
-            'User-Agent': 'MOFA-Apostille-Portal',
-            'Authorization': `token ${cfg.githubToken}`,
-            'Accept': 'application/vnd.github.v3+json'
-          },
-          timeout: 10000
-        });
-        if (ghRes.statusCode === 200 && ghRes.body && ghRes.body.content) {
-          const buf = Buffer.from(ghRes.body.content, 'base64');
-          try { if (IS_SERVERLESS) fs.writeFileSync(tmpUploadPath, buf); } catch (_) {}
-          const headers = { 'Content-Type': contentType, 'Cache-Control': 'public, max-age=31536000' };
-          if (ext === '.pdf') headers['Content-Disposition'] = 'inline';
-          res.writeHead(200, headers);
-          return res.end(buf);
+      for (const ghDir of ['public/uploads', 'uploads']) {
+        try {
+          const ghRes = await httpsRequest({
+            hostname: 'api.github.com',
+            path: `/repos/${owner}/${repo}/contents/${ghDir}/${encodeURIComponent(baseName)}?ref=${encodeURIComponent(branch)}`,
+            method: 'GET',
+            headers: {
+              'User-Agent': 'MOFA-Apostille-Portal',
+              'Authorization': `token ${cfg.githubToken}`,
+              'Accept': 'application/vnd.github.v3+json'
+            },
+            timeout: 10000
+          });
+          if (ghRes.statusCode === 200 && ghRes.body && ghRes.body.content) {
+            const buf = Buffer.from(ghRes.body.content, 'base64');
+            saveUploadToStore(baseName, contentType, buf.toString('base64'));
+            try { if (IS_SERVERLESS) fs.writeFileSync(tmpUploadPath, buf); } catch (_) {}
+            const headers = { 'Content-Type': contentType, 'Cache-Control': 'public, max-age=31536000' };
+            if (ext === '.pdf') headers['Content-Disposition'] = 'inline';
+            res.writeHead(200, headers);
+            return res.end(buf);
+          }
+        } catch (ghErr) {
+          console.warn('[GitHub Fetch Warning]:', ghErr.message);
         }
-      } catch (ghErr) {
-        console.warn('[GitHub Fetch Warning]:', ghErr.message);
       }
     }
 
-    // 6. Resilient Fallback: If requested a PDF and not found anywhere, serve verified default PDF
-    if (ext === '.pdf') {
-      const defaultPdfPath = path.join(ROOT_DIR, 'public', 'uploads', 'wLb2mwU18B98yhP5HgPkdE365DWUOhgJCl0djEsH.pdf');
-      if (fs.existsSync(defaultPdfPath)) {
-        res.writeHead(200, { 'Content-Type': 'application/pdf', 'Content-Disposition': 'inline' });
-        return fs.createReadStream(defaultPdfPath).pipe(res);
-      }
-    }
-
-    // If genuinely not found, 404 cleanly
+    // If genuinely not found, 404 cleanly (never mask missing files with someone else's PDF)
     res.writeHead(404, { 'Content-Type': 'text/plain' });
     return res.end('404 Not Found');
   }
 
-  let targetFile = path.join(ROOT_DIR, cleanPath);
+  let decodedStaticPath = cleanPath;
+  try { decodedStaticPath = decodeURIComponent(cleanPath); } catch (_) {}
+  if (decodedStaticPath.includes('\0')) {
+    res.writeHead(400, { 'Content-Type': 'text/plain' });
+    return res.end('Bad Request');
+  }
+
+  // Block sensitive internal directories and server/config files from direct public HTTP access
+  const lowerStatic = decodedStaticPath.toLowerCase();
+  const forbiddenPrefixes = [
+    '/data/', '/api/', '/.git', '/scratch/', '/data_backup', '/_backup',
+    '/server.js', '/package.json', '/package-lock.json', '/vercel.json',
+    '/start-portal.bat', '/cloudflared.exe', '/.gitignore', '/test_'
+  ];
+  if (lowerStatic === '/data' || lowerStatic === '/api' || forbiddenPrefixes.some(prefix => lowerStatic === prefix || lowerStatic.startsWith(prefix))) {
+    res.writeHead(403, { 'Content-Type': 'text/plain' });
+    return res.end('Access Denied');
+  }
+
+  let targetFile = path.resolve(ROOT_DIR, decodedStaticPath.replace(/^\/+/, ''));
   if (!fs.existsSync(targetFile) || !fs.statSync(targetFile).isFile()) {
-    const pubFile = path.join(ROOT_DIR, 'public', cleanPath);
+    const pubFile = path.resolve(ROOT_DIR, 'public', decodedStaticPath.replace(/^\/+/, ''));
     if (fs.existsSync(pubFile) && fs.statSync(pubFile).isFile()) {
       targetFile = pubFile;
-    } else if (IS_SERVERLESS && fs.existsSync(path.join('/tmp', path.basename(cleanPath))) && fs.statSync(path.join('/tmp', path.basename(cleanPath))).isFile()) {
-      targetFile = path.join('/tmp', path.basename(cleanPath));
+    } else if (IS_SERVERLESS) {
+      const tmpCandidate = path.resolve('/tmp', path.basename(decodedStaticPath));
+      if (fs.existsSync(tmpCandidate) && fs.statSync(tmpCandidate).isFile()) {
+        targetFile = tmpCandidate;
+      }
     }
   }
 
-  // Security check: ensure path is within ROOT_DIR or safe serverless /tmp
-  const isAllowedPath = targetFile.startsWith(ROOT_DIR) || (IS_SERVERLESS && targetFile.startsWith('/tmp'));
-  if (!isAllowedPath) {
+  // Security check: ensure resolved path is strictly inside ROOT_DIR or /tmp
+  const relRoot = path.relative(ROOT_DIR, targetFile);
+  const inRoot = relRoot && !relRoot.startsWith('..') && !path.isAbsolute(relRoot);
+  const relTmp = IS_SERVERLESS ? path.relative('/tmp', targetFile) : '..';
+  const inTmp = IS_SERVERLESS && relTmp && !relTmp.startsWith('..') && !path.isAbsolute(relTmp);
+  if (!inRoot && !inTmp) {
     res.writeHead(403, { 'Content-Type': 'text/plain' });
     return res.end('Access Denied');
   }
@@ -2021,7 +2099,12 @@ async function requestHandler(req, res) {
       responseHeaders['Content-Disposition'] = 'inline';
     }
     res.writeHead(200, responseHeaders);
-    fs.createReadStream(targetFile).pipe(res);
+    const stream = fs.createReadStream(targetFile);
+    stream.on('error', () => {
+      if (!res.headersSent) res.writeHead(500, { 'Content-Type': 'text/plain' });
+      res.end('Stream Error');
+    });
+    stream.pipe(res);
   } else {
     res.writeHead(404, { 'Content-Type': 'text/plain' });
     res.end('404 Not Found');
