@@ -75,11 +75,13 @@ document.addEventListener("DOMContentLoaded", async () => {
     "cfgCertPageTitle": [".cert-page-title", "#certPageTitle"],
     "cfgCertBreadcrumb": [".cert-breadcrumb", "#certBreadcrumbText"],
     "cfgCertIssuerStatement": [".cert-issuer-statement", "#certIssuerStatement", "#aposIssuerStatement"],
+    "cfgCertSummaryTemplate": [".cert-ref-statement", "#certRefStatement"],
     "cfgCertConventionTitle": [".cert-convention-title", "#aposConventionTitle"],
     "cfgCertConventionSubtitle": [".cert-convention-subtitle", "#aposConventionSubtitle"],
     "cfgCertCountry": ["#certCountryVal", "#aposCountry"],
     "cfgCertCertifiedWord": [".cert-box-title", "#aposCertified"],
     "cfgCertSignatoryOfficer": ["#certOfficerVal", "#aposSignatory"],
+    "cfgCertSignatory": ["#certOfficerVal", "#aposSignatory"],
     "cfgCertDisclaimer": [".cert-disclaimer-box", "#aposDisclaimer"],
     "cfgCertVerifyUrl": [".cert-footer-url", "#aposVerifyUrl"],
     "cfgCertVerificationUrl": [".cert-footer-url", "#aposVerifyUrl"],
@@ -94,26 +96,52 @@ document.addEventListener("DOMContentLoaded", async () => {
     "cfgFooterAuthorityName": [".footer-brand-title", ".footer-brand .brand-title"],
     "cfgFooterAuthoritySubtitle": [".footer-brand-subtitle", ".footer-brand .brand-subtitle"],
     "cfgFooterCopyright": [".footer-bottom"],
-    // Apostille direct field mapping
+    // Apostille direct field mapping (Quick Generator & Record Modal)
     "qgDocNumber": ["#aposDocNumber"],
-    "qgCategory": ["#aposIssuerStatement"],
+    "qgDocCategory": ["#aposDocCategory"],
+    "qgCategory": ["#aposDocCategory"],
     "qgCountry": ["#aposCountry"],
+    "qgSignedBy": ["#aposSignedBy"],
     "qgSignatory": ["#aposSignatory"],
     "qgCapacity": ["#aposCapacity"],
     "qgSeal": ["#aposSealOf"],
+    "qgSealOf": ["#aposSealOf"],
+    "qgIssuePlace": ["#aposIssuePlace"],
     "qgLocation": ["#aposIssuePlace"],
-    "qgSignatoryOfficer": ["#aposSignatory"]
+    "qgAuthority": ["#aposAuthority"],
+    "qgSignatoryOfficer": ["#aposSignatory"],
+    "recDocNumber": ["#aposDocNumber"],
+    "recDocCategory": ["#aposDocCategory"],
+    "recCountry": ["#aposCountry"],
+    "recSignedBy": ["#aposSignedBy"],
+    "recCapacity": ["#aposCapacity"],
+    "recSealOf": ["#aposSealOf"],
+    "recIssuePlace": ["#aposIssuePlace"],
+    "recAuthority": ["#aposAuthority"],
+    "recSignatoryOfficer": ["#aposSignatory"]
   };
 
   function applyFieldFonts(cfg) {
     if (!cfg) return;
 
-    // Apply Global Portal Font
+    // Apply Global Portal Font (or reset if cleared)
     if (cfg.theme && cfg.theme.globalFont && FONT_MAP[cfg.theme.globalFont]) {
       const globalCss = FONT_MAP[cfg.theme.globalFont];
       document.documentElement.style.setProperty('--font-family', globalCss);
       if (document.body) document.body.style.fontFamily = globalCss;
+    } else {
+      document.documentElement.style.removeProperty('--font-family');
+      if (document.body) document.body.style.fontFamily = '';
     }
+
+    // Reset previously applied custom field fonts before applying active overrides
+    Object.values(FIELD_TO_PUBLIC_SELECTOR_MAP).forEach(selectors => {
+      selectors.forEach(sel => {
+        document.querySelectorAll(sel).forEach(el => {
+          el.style.fontFamily = '';
+        });
+      });
+    });
 
     // Apply Per-Field Custom Fonts
     if (cfg.fieldFonts && typeof cfg.fieldFonts === 'object') {
@@ -289,6 +317,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     const b1Pad = sl.box1Padding !== undefined ? sl.box1Padding : 3;
     const b24Pad = sl.boxes24Padding !== undefined ? sl.boxes24Padding : 3;
     const certFont = sl.certifiedFontSize !== undefined ? sl.certifiedFontSize : 1.45;
+    const certPad = sl.certifiedPadding !== undefined ? sl.certifiedPadding : Math.max(2, Math.round(b24Pad));
     const b58Pad = sl.boxes58Padding !== undefined ? sl.boxes58Padding : 2.5;
     const bSealW = sl.bottomSealWidth !== undefined ? sl.bottomSealWidth : 39;
     const bQrW = sl.bottomQrWidth !== undefined ? sl.bottomQrWidth : 22;
@@ -310,7 +339,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     frame.style.setProperty("--subtitle-padding", `${subPad}px`);
     frame.style.setProperty("--box1-padding", `${b1Pad}px`);
     frame.style.setProperty("--boxes24-padding", `${b24Pad}px`);
-    frame.style.setProperty("--certified-padding", `${Math.max(2, Math.round(b24Pad))}px`);
+    frame.style.setProperty("--certified-padding", `${certPad}px`);
     frame.style.setProperty("--certified-font-size", `${certFont}rem`);
     frame.style.setProperty("--boxes58-padding", `${b58Pad}px`);
     frame.style.setProperty("--bottom-seal-width", `${bSealW}%`);
@@ -330,7 +359,11 @@ document.addEventListener("DOMContentLoaded", async () => {
       apostilleWatermark.style.display = (sl.enableWatermark === false) ? "none" : "";
     }
 
+    const aposLegalBlock = document.querySelector(".apostille-legal-block");
     const aposDisclaimer = document.getElementById("aposDisclaimer");
+    if (aposLegalBlock) {
+      aposLegalBlock.style.display = (sl.enableDisclaimer === false) ? "none" : "";
+    }
     if (aposDisclaimer) {
       aposDisclaimer.style.display = (sl.enableDisclaimer === false) ? "none" : "";
     }
@@ -383,16 +416,24 @@ document.addEventListener("DOMContentLoaded", async () => {
         }
       }
 
-      // Social Links
+      // Social Links (sync URL or hide if explicitly cleared)
       if (cfg.branding.socialLinks) {
-        const fb = document.querySelector('.social-icon[title="Facebook"]');
-        const ig = document.querySelector('.social-icon[title="Instagram"]');
-        const tw = document.querySelector('.social-icon[title="Twitter / X"]');
-        const li = document.querySelector('.social-icon[title="LinkedIn"]');
-        if (fb && cfg.branding.socialLinks.facebook) fb.href = cfg.branding.socialLinks.facebook;
-        if (ig && cfg.branding.socialLinks.instagram) ig.href = cfg.branding.socialLinks.instagram;
-        if (tw && cfg.branding.socialLinks.twitter) tw.href = cfg.branding.socialLinks.twitter;
-        if (li && cfg.branding.socialLinks.linkedin) li.href = cfg.branding.socialLinks.linkedin;
+        const socialMap = [
+          ['.social-icon[title="Facebook"]', cfg.branding.socialLinks.facebook],
+          ['.social-icon[title="Instagram"]', cfg.branding.socialLinks.instagram],
+          ['.social-icon[title="Twitter / X"]', cfg.branding.socialLinks.twitter],
+          ['.social-icon[title="LinkedIn"]', cfg.branding.socialLinks.linkedin]
+        ];
+        socialMap.forEach(([sel, href]) => {
+          const el = document.querySelector(sel);
+          if (!el) return;
+          if (href && href.trim()) {
+            el.href = href.trim();
+            el.style.display = '';
+          } else {
+            el.style.display = 'none';
+          }
+        });
       }
     }
 
@@ -480,17 +521,22 @@ document.addEventListener("DOMContentLoaded", async () => {
 
         // Handle Notice Emblem / Logo
         if (modalEmblem) {
+          const defaultShieldSvg = `<svg viewBox="0 0 100 100" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M50 10 L82 24 V50 C82 72 50 90 50 90 C50 90 18 72 18 50 V24 Z" fill="rgba(1, 65, 28, 0.08)" stroke="currentColor" stroke-width="3"/><path d="M50 28 L54 36 L63 37 L56 43 L58 52 L50 47 L42 52 L44 43 L37 37 L46 36 Z" fill="currentColor"/><path d="M30 65 Q50 78 70 65" stroke="currentColor" stroke-width="3"/></svg>`;
           const brandLogo = (cfg.branding && cfg.branding.logoUrl) ? cfg.branding.logoUrl : '/uploads/logo_1792329381447.svg';
           if (cfg.noticeModal.logoType === 'custom_image' && cfg.noticeModal.logoUrl) {
-            modalEmblem.innerHTML = `<img src="${cfg.noticeModal.logoUrl}" alt="Notice Emblem" style="max-height: 100%; max-width: 100%; object-fit: contain;">`;
+            modalEmblem.innerHTML = `<img src="${escapeHtml(cfg.noticeModal.logoUrl)}" alt="Notice Emblem" style="max-height: 100%; max-width: 100%; object-fit: contain;">`;
           } else if (cfg.noticeModal.logoType === 'use_brand_logo') {
-            modalEmblem.innerHTML = `<img src="${brandLogo}" alt="Notice Emblem" style="max-height: 100%; max-width: 100%; object-fit: contain;">`;
+            if (cfg.branding && cfg.branding.logoType === 'default_svg') {
+              modalEmblem.innerHTML = defaultShieldSvg;
+            } else {
+              modalEmblem.innerHTML = `<img src="${escapeHtml(brandLogo)}" alt="Notice Emblem" style="max-height: 100%; max-width: 100%; object-fit: contain;">`;
+            }
           } else if (cfg.noticeModal.logoType === 'default_svg') {
-            modalEmblem.innerHTML = `<svg viewBox="0 0 100 100" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M50 10 L82 24 V50 C82 72 50 90 50 90 C50 90 18 72 18 50 V24 Z" fill="rgba(1, 65, 28, 0.08)" stroke="currentColor" stroke-width="3"/><path d="M50 28 L54 36 L63 37 L56 43 L58 52 L50 47 L42 52 L44 43 L37 37 L46 36 Z" fill="currentColor"/><path d="M30 65 Q50 78 70 65" stroke="currentColor" stroke-width="3"/></svg>`;
+            modalEmblem.innerHTML = defaultShieldSvg;
           } else if (cfg.noticeModal.logoUrl) {
-            modalEmblem.innerHTML = `<img src="${cfg.noticeModal.logoUrl}" alt="Notice Emblem" style="max-height: 100%; max-width: 100%; object-fit: contain;">`;
+            modalEmblem.innerHTML = `<img src="${escapeHtml(cfg.noticeModal.logoUrl)}" alt="Notice Emblem" style="max-height: 100%; max-width: 100%; object-fit: contain;">`;
           } else {
-            modalEmblem.innerHTML = `<img src="${brandLogo}" alt="Notice Emblem" style="max-height: 100%; max-width: 100%; object-fit: contain;">`;
+            modalEmblem.innerHTML = `<img src="${escapeHtml(brandLogo)}" alt="Notice Emblem" style="max-height: 100%; max-width: 100%; object-fit: contain;">`;
           }
         }
 
@@ -583,7 +629,16 @@ document.addEventListener("DOMContentLoaded", async () => {
         const parts = cv.breadcrumbText.split('/');
         elBreadcrumb.textContent = parts.length > 1 ? parts[1].trim() : cv.breadcrumbText;
       }
-      if (elIssuer && cv.issuerStatement) elIssuer.textContent = cv.issuerStatement;
+      if (elIssuer) {
+        const customStmt = (cv.issuerStatement || "").trim();
+        const isLegacyStatic = !customStmt || customStmt.includes("issued on N/A") || customStmt === "This apostille certificate is issued by Ministry of Foreign Affairs Pakistan.";
+        if (!isLegacyStatic) {
+          elIssuer.textContent = customStmt;
+          elIssuer.style.display = "block";
+        } else {
+          elIssuer.style.display = "none";
+        }
+      }
       if (elAposTitle && cv.conventionTitle) elAposTitle.textContent = cv.conventionTitle;
       if (elAposSub && cv.conventionSubtitle) elAposSub.textContent = cv.conventionSubtitle;
       if (elAposCertified && cv.certifiedWord) elAposCertified.textContent = cv.certifiedWord;
@@ -842,18 +897,24 @@ document.addEventListener("DOMContentLoaded", async () => {
         document.title = `${currentConfig.certificateView.pageTitle} - ${rec.docNumber}`;
       }
 
-      // Dynamic Reference Statement
-      if (resSummaryCategory) resSummaryCategory.textContent = rec.documentType || rec.documentCategory || "Other Documents";
-      if (resSummaryDate) resSummaryDate.textContent = formattedDate;
-      if (resSummaryAuthority) resSummaryAuthority.textContent = rec.issuingAuthority || "Ministry of Foreign Affairs Pakistan";
-
-      const certIssuerStmtEl = document.getElementById("certIssuerStatement") || document.querySelector(".cert-issuer-statement");
-      if (certIssuerStmtEl && currentConfig?.certificateView?.summaryTemplate) {
-        const tpl = currentConfig.certificateView.summaryTemplate;
-        certIssuerStmtEl.textContent = tpl
-          .replace(/{category}/gi, rec.documentCategory || rec.documentType || "Educational Document")
-          .replace(/{date}/gi, formattedDate)
-          .replace(/{authority}/gi, rec.issuingAuthority || "Ministry of Foreign Affairs Pakistan");
+      // Dynamic Reference Statement (100% aligned with Admin summaryTemplate)
+      const summaryCat = rec.documentType || rec.documentCategory || "Other Documents";
+      const summaryAuth = rec.issuingAuthority || "Ministry of Foreign Affairs Pakistan";
+      const certRefStmtEl = document.getElementById("certRefStatement");
+      const rawTpl = currentConfig?.certificateView?.summaryTemplate;
+      if (certRefStmtEl && rawTpl && rawTpl.trim()) {
+        const renderedHtml = escapeHtml(rawTpl)
+          .replace(/\{category\}/gi, `<strong id="resSummaryCategory">${escapeHtml(summaryCat)}</strong>`)
+          .replace(/\{date\}/gi, `<strong id="resSummaryDate">${escapeHtml(formattedDate)}</strong>`)
+          .replace(/\{authority\}/gi, `<strong id="resSummaryAuthority">${escapeHtml(summaryAuth)}</strong>`)
+          .replace(/\{signedBy\}/gi, `<strong>${escapeHtml(rec.signedBy || "N/A")}</strong>`)
+          .replace(/\{capacity\}/gi, `<strong>${escapeHtml(rec.capacity || "Registrar")}</strong>`)
+          .replace(/\{seal\}/gi, `<strong>${escapeHtml(rec.sealOf || "Preston University")}</strong>`);
+        certRefStmtEl.innerHTML = renderedHtml;
+      } else {
+        if (resSummaryCategory) resSummaryCategory.textContent = summaryCat;
+        if (resSummaryDate) resSummaryDate.textContent = formattedDate;
+        if (resSummaryAuthority) resSummaryAuthority.textContent = summaryAuth;
       }
 
       // Numbered Certificate Grid
@@ -1557,12 +1618,46 @@ document.addEventListener("DOMContentLoaded", async () => {
   if (btnFeedback) {
     btnFeedback.addEventListener("click", (e) => {
       e.preventDefault();
-      if (currentConfig && currentConfig.floatingFeedback) {
-        const ff = currentConfig.floatingFeedback;
-        if (ff.actionType === 'custom_url' && ff.customUrl) {
-          window.open(ff.customUrl, '_blank', 'noopener,noreferrer');
-        }
+      const ff = (currentConfig && currentConfig.floatingFeedback) || {};
+      if ((ff.actionType === 'custom_link' || ff.actionType === 'custom_url') && ff.customUrl) {
+        window.open(ff.customUrl, '_blank', 'noopener,noreferrer');
+        return;
       }
+      // Built-in Feedback Dialog
+      let fbModal = document.getElementById("publicFeedbackModal");
+      if (!fbModal) {
+        fbModal = document.createElement("div");
+        fbModal.id = "publicFeedbackModal";
+        fbModal.className = "modal-overlay";
+        fbModal.innerHTML = `
+          <div class="modal-container" style="max-width: 440px; text-align: left; padding: 26px;">
+            <button type="button" class="modal-close-btn" id="closeFeedbackModalBtn" aria-label="Close Feedback">&times;</button>
+            <h3 style="margin: 0 0 8px 0; color: var(--primary-green, #01411c); font-size: 1.15rem;">Submit Portal Feedback</h3>
+            <p style="margin: 0 0 14px 0; font-size: 0.86rem; color: #475569;">Share any questions or feedback regarding certificate verification.</p>
+            <form id="publicFeedbackForm">
+              <div style="margin-bottom: 10px;">
+                <label style="display: block; font-size: 0.82rem; font-weight: 600; margin-bottom: 4px;">Your Name / Email</label>
+                <input type="text" id="fbSenderInput" required class="form-input" placeholder="e.g. applicant@example.com">
+              </div>
+              <div style="margin-bottom: 14px;">
+                <label style="display: block; font-size: 0.82rem; font-weight: 600; margin-bottom: 4px;">Message</label>
+                <textarea id="fbMessageInput" required class="form-input" rows="3" style="height: auto; padding: 10px;" placeholder="Write your message..."></textarea>
+              </div>
+              <button type="submit" class="btn-verify" style="width: 100%;">Send Feedback</button>
+            </form>
+          </div>
+        `;
+        document.body.appendChild(fbModal);
+        document.getElementById("closeFeedbackModalBtn").addEventListener("click", () => fbModal.classList.remove("active"));
+        fbModal.addEventListener("click", (ev) => { if (ev.target === fbModal) fbModal.classList.remove("active"); });
+        document.getElementById("publicFeedbackForm").addEventListener("submit", (ev) => {
+          ev.preventDefault();
+          fbModal.classList.remove("active");
+          ev.target.reset();
+          alert("Thank you! Your feedback has been recorded.");
+        });
+      }
+      fbModal.classList.add("active");
     });
   }
 

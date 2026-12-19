@@ -240,18 +240,18 @@ async function commitRecordsToGitHub(records, commitMsg = "Auto-sync document re
   }
 }
 
-// Upstash / Vercel KV REST persistence
-async function syncToKV(records) {
+// Upstash / Vercel KV REST persistence (generic key-value helpers)
+async function kvSet(key, value) {
   const cfg = getCloudConfig();
   if (!cfg.kvRestApiUrl || !cfg.kvRestApiToken) return { success: false };
 
   try {
-    const targetUrl = `${cfg.kvRestApiUrl.replace(/\/+$/, '')}/set/mofa_records`;
+    const targetUrl = `${cfg.kvRestApiUrl.replace(/\/+$/, '')}/set/${encodeURIComponent(key)}`;
     const url = new URL(targetUrl);
     const isHttps = url.protocol === 'https:';
     const lib = isHttps ? https : http;
 
-    const payload = JSON.stringify(records);
+    const payload = typeof value === 'string' ? value : JSON.stringify(value);
     return new Promise((resolve) => {
       const req = lib.request({
         hostname: url.hostname,
@@ -277,12 +277,12 @@ async function syncToKV(records) {
   }
 }
 
-async function fetchFromKV() {
+async function kvGet(key) {
   const cfg = getCloudConfig();
   if (!cfg.kvRestApiUrl || !cfg.kvRestApiToken) return null;
 
   try {
-    const targetUrl = `${cfg.kvRestApiUrl.replace(/\/+$/, '')}/get/mofa_records`;
+    const targetUrl = `${cfg.kvRestApiUrl.replace(/\/+$/, '')}/get/${encodeURIComponent(key)}`;
     const url = new URL(targetUrl);
     const isHttps = url.protocol === 'https:';
     const lib = isHttps ? https : http;
@@ -303,9 +303,11 @@ async function fetchFromKV() {
         res.on('end', () => {
           try {
             const parsed = JSON.parse(body);
-            if (parsed && parsed.result) {
-              const recs = typeof parsed.result === 'string' ? JSON.parse(parsed.result) : parsed.result;
-              if (Array.isArray(recs)) return resolve(recs);
+            if (parsed && parsed.result !== undefined && parsed.result !== null) {
+              if (typeof parsed.result === 'string') {
+                try { return resolve(JSON.parse(parsed.result)); } catch { return resolve(parsed.result); }
+              }
+              return resolve(parsed.result);
             }
           } catch {}
           resolve(null);
@@ -320,22 +322,39 @@ async function fetchFromKV() {
   }
 }
 
+async function syncToKV(records) {
+  return kvSet('mofa_records', records);
+}
+
+async function fetchFromKV() {
+  const res = await kvGet('mofa_records');
+  return Array.isArray(res) ? res : null;
+}
+
 function shouldSkipCloudSync(req) {
   if (process.env.DISABLE_CLOUD_SYNC === '1') return true;
   if (req && req.headers && req.headers['x-skip-cloud-sync'] === '1') return true;
   return false;
 }
 
-// Background Cloud Sync dispatcher
-function syncRecordsToCloud(records, skip = false) {
-  if (skip) return;
+// Cloud Sync dispatcher (awaited on serverless so Lambda does not freeze before sync completes)
+async function syncRecordsToCloud(records, skip = false) {
+  if (skip) return { skipped: true };
   const cfg = getCloudConfig();
+  const tasks = [];
   if (cfg.kvRestApiUrl && cfg.kvRestApiToken) {
-    syncToKV(records).catch(err => console.error('[KV Sync Error]:', err.message));
+    tasks.push(syncToKV(records).catch(err => ({ success: false, reason: err.message })));
   }
   if (cfg.githubToken && cfg.githubRepo && cfg.autoCommit) {
-    commitRecordsToGitHub(records).catch(err => console.error('[GitHub Sync Error]:', err.message));
+    tasks.push(commitRecordsToGitHub(records).catch(err => ({ success: false, reason: err.message })));
   }
+  if (tasks.length === 0) return { success: false, reason: 'No cloud persistence configured' };
+  if (IS_SERVERLESS) {
+    const results = await Promise.allSettled(tasks);
+    return { success: results.some(r => r.status === 'fulfilled' && r.value && r.value.success), results };
+  }
+  Promise.allSettled(tasks).catch(() => {});
+  return { queued: true };
 }
 
 // GitHub Auto-Commit for uploaded media / documents
@@ -366,91 +385,31 @@ async function commitConfigFileToGitHub(config, commitMsg = "Auto-sync published
 }
 
 async function syncConfigToKV(config) {
-  const cfg = getCloudConfig();
-  if (!cfg.kvRestApiUrl || !cfg.kvRestApiToken) return { success: false };
-
-  try {
-    const targetUrl = `${cfg.kvRestApiUrl.replace(/\/+$/, '')}/set/mofa_config`;
-    const url = new URL(targetUrl);
-    const isHttps = url.protocol === 'https:';
-    const lib = isHttps ? https : http;
-
-    const payload = JSON.stringify(config);
-    return new Promise((resolve) => {
-      const req = lib.request({
-        hostname: url.hostname,
-        port: url.port || (isHttps ? 443 : 80),
-        path: url.pathname + url.search,
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${cfg.kvRestApiToken}`,
-          'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(payload)
-        },
-        timeout: 8000
-      }, res => resolve({ success: res.statusCode >= 200 && res.statusCode < 300 }));
-      req.on('error', () => resolve({ success: false }));
-      req.on('timeout', () => { req.destroy(); resolve({ success: false }); });
-      req.write(payload);
-      req.end();
-    });
-  } catch {
-    return { success: false };
-  }
+  return kvSet('mofa_config', config);
 }
 
 async function fetchConfigFromKV() {
-  const cfg = getCloudConfig();
-  if (!cfg.kvRestApiUrl || !cfg.kvRestApiToken) return null;
-
-  try {
-    const targetUrl = `${cfg.kvRestApiUrl.replace(/\/+$/, '')}/get/mofa_config`;
-    const url = new URL(targetUrl);
-    const isHttps = url.protocol === 'https:';
-    const lib = isHttps ? https : http;
-
-    return new Promise((resolve) => {
-      const req = lib.request({
-        hostname: url.hostname,
-        port: url.port || (isHttps ? 443 : 80),
-        path: url.pathname + url.search,
-        method: 'GET',
-        headers: {
-          'Authorization': `Bearer ${cfg.kvRestApiToken}`
-        },
-        timeout: 8000
-      }, res => {
-        let body = '';
-        res.on('data', chunk => body += chunk);
-        res.on('end', () => {
-          try {
-            const parsed = JSON.parse(body);
-            if (parsed && parsed.result) {
-              const c = typeof parsed.result === 'string' ? JSON.parse(parsed.result) : parsed.result;
-              if (c && typeof c === 'object') return resolve(c);
-            }
-          } catch {}
-          resolve(null);
-        });
-      });
-      req.on('error', () => resolve(null));
-      req.on('timeout', () => { req.destroy(); resolve(null); });
-      req.end();
-    });
-  } catch {
-    return null;
-  }
+  const c = await kvGet('mofa_config');
+  return (c && typeof c === 'object') ? c : null;
 }
 
-function syncConfigToCloud(config, skip = false) {
-  if (skip) return;
+async function syncConfigToCloud(config, skip = false) {
+  if (skip) return { skipped: true };
   const cfg = getCloudConfig();
+  const tasks = [];
   if (cfg.kvRestApiUrl && cfg.kvRestApiToken) {
-    syncConfigToKV(config).catch(err => console.error('[KV Config Sync Error]:', err.message));
+    tasks.push(syncConfigToKV(config).catch(err => ({ success: false, reason: err.message })));
   }
   if (cfg.githubToken && cfg.githubRepo && cfg.autoCommit) {
-    commitConfigFileToGitHub(config).catch(err => console.error('[GitHub Config Sync Error]:', err.message));
+    tasks.push(commitConfigFileToGitHub(config).catch(err => ({ success: false, reason: err.message })));
   }
+  if (tasks.length === 0) return { success: false };
+  if (IS_SERVERLESS) {
+    const results = await Promise.allSettled(tasks);
+    return { success: results.some(r => r.status === 'fulfilled' && r.value && r.value.success) };
+  }
+  Promise.allSettled(tasks).catch(() => {});
+  return { queued: true };
 }
 
 function normalizeDate(str) {
@@ -485,28 +444,97 @@ function normalizeDate(str) {
   return clean;
 }
 
-let isCloudSyncChecked = false;
-async function ensureCloudSync() {
-  if (isCloudSyncChecked) return;
-  isCloudSyncChecked = true;
+async function fetchJsonFromGitHub(repoFilePath) {
+  const cfg = getCloudConfig();
+  if (!cfg.githubToken || !cfg.githubRepo) return null;
+  const [owner, repo] = cfg.githubRepo.split('/');
+  if (!owner || !repo) return null;
+  const branch = cfg.githubBranch || 'main';
+  const encodedPath = repoFilePath.split('/').map(seg => encodeURIComponent(seg)).join('/');
   try {
-    const kvRecords = await fetchFromKV();
-    if (kvRecords && Array.isArray(kvRecords) && kvRecords.length > 0) {
-      const diskRecords = readJsonSafe(RECORDS_FILE, []);
-      if (kvRecords.length > diskRecords.length) {
-        atomicWriteJson(RECORDS_FILE, kvRecords);
-        console.log(`[Cloud Persistence] Restored ${kvRecords.length} records from Upstash KV.`);
-      }
+    const ghRes = await httpsRequest({
+      hostname: 'api.github.com',
+      path: `/repos/${owner}/${repo}/contents/${encodedPath}?ref=${encodeURIComponent(branch)}`,
+      method: 'GET',
+      headers: {
+        'User-Agent': 'MOFA-Apostille-Portal',
+        'Authorization': `token ${cfg.githubToken}`,
+        'Accept': 'application/vnd.github.v3+json'
+      },
+      timeout: 5000
+    });
+    if (ghRes.statusCode === 200 && ghRes.body && ghRes.body.content) {
+      return JSON.parse(Buffer.from(ghRes.body.content, 'base64').toString('utf8'));
     }
-    const kvConfig = await fetchConfigFromKV();
-    if (kvConfig && kvConfig.branding) {
-      const diskConfig = readJsonSafe(PUBLISHED_CONFIG_FILE, {});
-      const kvVer = kvConfig.metadata?.version || 0;
-      const diskVer = diskConfig.metadata?.version || 0;
-      if (kvVer > diskVer) {
-        atomicWriteJson(PUBLISHED_CONFIG_FILE, kvConfig);
-        atomicWriteJson(DRAFT_CONFIG_FILE, kvConfig);
-        console.log('[Cloud Persistence] Restored published config from Upstash KV.');
+  } catch (_) {}
+  return null;
+}
+
+let lastCloudSyncAt = 0;
+const CLOUD_SYNC_TTL_MS = 3000;
+async function ensureCloudSync(force = false) {
+  const now = Date.now();
+  const cfg = getCloudConfig();
+  const hasKv = !!(cfg.kvRestApiUrl && cfg.kvRestApiToken);
+
+  // Locally, disk is authoritative; only poll KV with TTL on serverless or cold start
+  if (!IS_SERVERLESS && lastCloudSyncAt > 0 && !force) return;
+  if (!force && lastCloudSyncAt > 0 && (!hasKv || (now - lastCloudSyncAt) < CLOUD_SYNC_TTL_MS)) return;
+
+  const isColdStart = lastCloudSyncAt === 0;
+  lastCloudSyncAt = now;
+
+  try {
+    if (hasKv) {
+      const [kvRecords, kvConfig, kvDraft, kvNav, kvAuth] = await Promise.all([
+        fetchFromKV(),
+        fetchConfigFromKV(),
+        kvGet('mofa_draft_config'),
+        kvGet('mofa_admin_nav'),
+        kvGet('mofa_auth')
+      ]);
+      if (kvRecords && Array.isArray(kvRecords)) {
+        const diskRecords = readJsonSafe(RECORDS_FILE, []);
+        if (kvRecords.length >= diskRecords.length || IS_SERVERLESS) {
+          atomicWriteJson(RECORDS_FILE, kvRecords);
+        }
+      }
+      if (kvConfig && kvConfig.branding) {
+        const diskConfig = readJsonSafe(PUBLISHED_CONFIG_FILE, {});
+        const kvVer = kvConfig.metadata?.version || 0;
+        const diskVer = diskConfig.metadata?.version || 0;
+        if (kvVer >= diskVer) {
+          atomicWriteJson(PUBLISHED_CONFIG_FILE, kvConfig);
+          if (!kvDraft) atomicWriteJson(DRAFT_CONFIG_FILE, kvConfig);
+        }
+      }
+      if (kvDraft && kvDraft.branding) {
+        atomicWriteJson(DRAFT_CONFIG_FILE, kvDraft);
+      }
+      if (kvNav && Array.isArray(kvNav.items)) {
+        atomicWriteJson(ADMIN_NAV_FILE, kvNav);
+      }
+      if (kvAuth && kvAuth.hash) {
+        atomicWriteJson(AUTH_FILE, kvAuth);
+      }
+    } else if (IS_SERVERLESS && isColdStart && cfg.githubToken && cfg.githubRepo) {
+      // GitHub-only fallback on cold start so newly committed changes load immediately
+      const [ghRecords, ghConfig] = await Promise.all([
+        fetchJsonFromGitHub(cfg.githubFilePath || 'data/records.json'),
+        fetchJsonFromGitHub('data/config.published.json')
+      ]);
+      if (Array.isArray(ghRecords) && ghRecords.length > 0) {
+        const diskRecords = readJsonSafe(RECORDS_FILE, []);
+        if (ghRecords.length >= diskRecords.length) {
+          atomicWriteJson(RECORDS_FILE, ghRecords);
+        }
+      }
+      if (ghConfig && ghConfig.branding) {
+        const diskConfig = readJsonSafe(PUBLISHED_CONFIG_FILE, {});
+        if ((ghConfig.metadata?.version || 0) > (diskConfig.metadata?.version || 0)) {
+          atomicWriteJson(PUBLISHED_CONFIG_FILE, ghConfig);
+          atomicWriteJson(DRAFT_CONFIG_FILE, ghConfig);
+        }
       }
     }
   } catch (err) {
@@ -1110,7 +1138,7 @@ async function handleRequestInner(req, res) {
         };
         records.unshift(match);
         atomicWriteJson(RECORDS_FILE, records);
-        syncRecordsToCloud(records, skipCloudSync);
+        await syncRecordsToCloud(records, skipCloudSync);
         if (backupRecord.signatureData && backupRecord.signatureUrl) {
           saveUploadToStore(path.basename(backupRecord.signatureUrl), 'image/png', backupRecord.signatureData);
         }
@@ -1266,6 +1294,9 @@ async function handleRequestInner(req, res) {
       auth.salt = salt;
       auth.updatedAt = new Date().toISOString();
       atomicWriteJson(AUTH_FILE, auth);
+      if (IS_SERVERLESS && !skipCloudSync) {
+        await kvSet('mofa_auth', auth).catch(() => {});
+      }
 
       return sendJson(res, 200, { success: true, message: "Password updated successfully." });
     } catch (err) {
@@ -1294,6 +1325,9 @@ async function handleRequestInner(req, res) {
           return sendJson(res, 400, { success: false, message: "Invalid sidebar configuration format. 'items' array required." });
         }
         atomicWriteJson(ADMIN_NAV_FILE, payload);
+        if (IS_SERVERLESS && !skipCloudSync) {
+          await kvSet('mofa_admin_nav', payload).catch(() => {});
+        }
         return sendJson(res, 200, { success: true, message: "Admin sidebar configuration saved successfully." });
       } catch (err) {
         return sendJson(res, 500, { success: false, message: "Failed to save admin sidebar configuration." });
@@ -1303,6 +1337,9 @@ async function handleRequestInner(req, res) {
     // POST /api/admin/sidebar/reset (Restore default admin tabs safely)
     if (pathname === '/api/admin/sidebar/reset' && method === 'POST') {
       atomicWriteJson(ADMIN_NAV_FILE, DEFAULT_ADMIN_NAV);
+      if (IS_SERVERLESS && !skipCloudSync) {
+        await kvSet('mofa_admin_nav', DEFAULT_ADMIN_NAV).catch(() => {});
+      }
       return sendJson(res, 200, { success: true, message: "Admin sidebar successfully restored to default tabs.", data: DEFAULT_ADMIN_NAV });
     }
   }
@@ -1348,6 +1385,9 @@ async function handleRequestInner(req, res) {
           lastSavedAt: new Date().toISOString()
         };
         atomicWriteJson(DRAFT_CONFIG_FILE, newDraft);
+        if (IS_SERVERLESS && !skipCloudSync) {
+          await kvSet('mofa_draft_config', newDraft).catch(() => {});
+        }
         return sendJson(res, 200, { success: true, message: "Draft saved successfully. Live site remains unchanged.", config: newDraft });
       } catch (err) {
         return sendJson(res, 500, { success: false, message: "Failed to save draft: " + err.message });
@@ -1394,7 +1434,10 @@ async function handleRequestInner(req, res) {
         atomicWriteJson(PUBLISHED_CONFIG_FILE, publishedData);
         // Also sync draft metadata
         atomicWriteJson(DRAFT_CONFIG_FILE, publishedData);
-        syncConfigToCloud(publishedData, skipCloudSync);
+        if (IS_SERVERLESS && !skipCloudSync) {
+          await kvSet('mofa_draft_config', publishedData).catch(() => {});
+        }
+        await syncConfigToCloud(publishedData, skipCloudSync);
 
         return sendJson(res, 200, {
           success: true,
@@ -1472,7 +1515,7 @@ async function handleRequestInner(req, res) {
 
       atomicWriteJson(PUBLISHED_CONFIG_FILE, rollbackData);
       atomicWriteJson(DRAFT_CONFIG_FILE, rollbackData);
-      syncConfigToCloud(rollbackData, skipCloudSync);
+      await syncConfigToCloud(rollbackData, skipCloudSync);
 
       return sendJson(res, 200, { success: true, message: "Successfully rolled back to previous published version." });
     }
@@ -1543,7 +1586,7 @@ async function handleRequestInner(req, res) {
           }
         });
         atomicWriteJson(RECORDS_FILE, finalRecords);
-        syncRecordsToCloud(finalRecords, skipCloudSync);
+        await syncRecordsToCloud(finalRecords, skipCloudSync);
 
         return sendJson(res, 200, {
           success: true,
@@ -1627,12 +1670,19 @@ async function handleRequestInner(req, res) {
       if (newRecord.pdfData) {
         const safePdfName = newRecord.pdfUrl ? path.basename(newRecord.pdfUrl) : (newRecord.pdfFileName || `${newRecord.docNumber}.pdf`);
         saveUploadToStore(safePdfName, 'application/pdf', newRecord.pdfData);
-        commitUploadFileToGitHub(safePdfName, newRecord.pdfData, 'application/pdf', skipCloudSync).catch(e => console.warn('[Async Git Commit Error]:', e.message));
+        if (IS_SERVERLESS) {
+          await Promise.allSettled([
+            kvSet(`mofa_upload:${safePdfName}`, { mimeType: 'application/pdf', data: newRecord.pdfData.includes(',') ? newRecord.pdfData.split(',')[1] : newRecord.pdfData }),
+            commitUploadFileToGitHub(safePdfName, newRecord.pdfData, 'application/pdf', skipCloudSync)
+          ]);
+        } else {
+          commitUploadFileToGitHub(safePdfName, newRecord.pdfData, 'application/pdf', skipCloudSync).catch(e => console.warn('[Async Git Commit Error]:', e.message));
+        }
       }
 
       records.unshift(newRecord);
       atomicWriteJson(RECORDS_FILE, records);
-      syncRecordsToCloud(records, skipCloudSync);
+      await syncRecordsToCloud(records, skipCloudSync);
       return sendJson(res, 201, { success: true, record: newRecord });
     }
 
@@ -1708,12 +1758,19 @@ async function handleRequestInner(req, res) {
         if (newRecord.pdfData) {
           const safePdfName = newRecord.pdfUrl ? path.basename(newRecord.pdfUrl) : (newRecord.pdfFileName || `${newRecord.docNumber}.pdf`);
           saveUploadToStore(safePdfName, 'application/pdf', newRecord.pdfData);
-          commitUploadFileToGitHub(safePdfName, newRecord.pdfData, 'application/pdf', skipCloudSync).catch(e => console.warn('[Async Git Commit Error]:', e.message));
+          if (IS_SERVERLESS) {
+            await Promise.allSettled([
+              kvSet(`mofa_upload:${safePdfName}`, { mimeType: 'application/pdf', data: newRecord.pdfData.includes(',') ? newRecord.pdfData.split(',')[1] : newRecord.pdfData }),
+              commitUploadFileToGitHub(safePdfName, newRecord.pdfData, 'application/pdf', skipCloudSync)
+            ]);
+          } else {
+            commitUploadFileToGitHub(safePdfName, newRecord.pdfData, 'application/pdf', skipCloudSync).catch(e => console.warn('[Async Git Commit Error]:', e.message));
+          }
         }
 
         records.unshift(newRecord);
         atomicWriteJson(RECORDS_FILE, records);
-        syncRecordsToCloud(records, skipCloudSync);
+        await syncRecordsToCloud(records, skipCloudSync);
         return sendJson(res, 200, { success: true, record: newRecord, upserted: true });
       }
 
@@ -1760,11 +1817,18 @@ async function handleRequestInner(req, res) {
       if (records[index].pdfData) {
         const safePdfName = records[index].pdfUrl ? path.basename(records[index].pdfUrl) : (records[index].pdfFileName || `${records[index].docNumber}.pdf`);
         saveUploadToStore(safePdfName, 'application/pdf', records[index].pdfData);
-        commitUploadFileToGitHub(safePdfName, records[index].pdfData, 'application/pdf', skipCloudSync).catch(e => console.warn('[Async Git Commit Error]:', e.message));
+        if (IS_SERVERLESS) {
+          await Promise.allSettled([
+            kvSet(`mofa_upload:${safePdfName}`, { mimeType: 'application/pdf', data: records[index].pdfData.includes(',') ? records[index].pdfData.split(',')[1] : records[index].pdfData }),
+            commitUploadFileToGitHub(safePdfName, records[index].pdfData, 'application/pdf', skipCloudSync)
+          ]);
+        } else {
+          commitUploadFileToGitHub(safePdfName, records[index].pdfData, 'application/pdf', skipCloudSync).catch(e => console.warn('[Async Git Commit Error]:', e.message));
+        }
       }
 
       atomicWriteJson(RECORDS_FILE, records);
-      syncRecordsToCloud(records, skipCloudSync);
+      await syncRecordsToCloud(records, skipCloudSync);
       return sendJson(res, 200, { success: true, record: records[index] });
     }
 
@@ -1777,7 +1841,7 @@ async function handleRequestInner(req, res) {
         newRecords = records.filter(r => r.docNumber && r.docNumber.toUpperCase() !== recId.toUpperCase());
       }
       atomicWriteJson(RECORDS_FILE, newRecords);
-      syncRecordsToCloud(newRecords, skipCloudSync);
+      await syncRecordsToCloud(newRecords, skipCloudSync);
       return sendJson(res, 200, { success: true, message: "Record deleted successfully." });
     }
   }
@@ -1924,7 +1988,15 @@ async function handleRequestInner(req, res) {
       }
 
       saveUploadToStore(safeName, mimeType, data.fileData);
-      commitUploadFileToGitHub(safeName, data.fileData, mimeType, skipCloudSync).catch(e => console.warn('[Async Upload Git Commit Error]:', e.message));
+      const cleanB64ForKv = data.fileData.includes(',') ? data.fileData.split(',')[1] : data.fileData;
+      if (IS_SERVERLESS && !skipCloudSync) {
+        await Promise.allSettled([
+          kvSet(`mofa_upload:${safeName}`, { mimeType, data: cleanB64ForKv }),
+          commitUploadFileToGitHub(safeName, data.fileData, mimeType, skipCloudSync)
+        ]);
+      } else {
+        commitUploadFileToGitHub(safeName, data.fileData, mimeType, skipCloudSync).catch(e => console.warn('[Async Upload Git Commit Error]:', e.message));
+      }
 
       return sendJson(res, 200, {
         success: true,
@@ -1974,9 +2046,13 @@ async function handleRequestInner(req, res) {
       return fs.createReadStream(tmpUploadPath).pipe(res);
     }
 
-    // 3. Check persistent Uploads Store (data/uploads_store.json)
+    // 3. Check persistent Uploads Store (data/uploads_store.json) and Upstash KV
     const store = getUploadsStore();
-    const storeItem = store[baseName] || store[rawBaseName];
+    let storeItem = store[baseName] || store[rawBaseName];
+    if ((!storeItem || !storeItem.data) && getCloudConfig().kvRestApiUrl) {
+      const kvItem = await kvGet(`mofa_upload:${baseName}`);
+      if (kvItem && kvItem.data) storeItem = kvItem;
+    }
     if (storeItem && storeItem.data) {
       const buf = Buffer.from(storeItem.data, 'base64');
       try { if (IS_SERVERLESS) fs.writeFileSync(tmpUploadPath, buf); } catch (_) {}

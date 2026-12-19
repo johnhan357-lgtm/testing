@@ -144,7 +144,7 @@
     "statusBadgeText": "Document Certificate Verified",
     "breadcrumbText": "Home / Apostille verification",
     "issuerStatement": "This apostille refers to Other Documents and issued on N/A and is Approved by Ministry of Foreign Affairs Pakistan",
-    "summaryTemplate": "This {category} has been signed by N/A, Registrar, Preston University, and issued on {date} by {authority}.",
+    "summaryTemplate": "This apostille refers to {category} and issued on {date} and is Approved by {authority}",
     "watermarkText": "GOVTOFPAKISTAN",
     "conventionTitle": "APOSTILLE",
     "conventionSubtitle": "(Convention de La Haye du 5 October 1961)",
@@ -189,8 +189,8 @@
     }
   },
   "metadata": {
-    "lastSavedAt": "2026-12-06T15:50:05.064Z",
-    "lastPublishedAt": "2026-12-06T15:49:57.764Z",
-    "version": 1022
+    "lastSavedAt": "2026-12-19T14:26:32.719Z",
+    "lastPublishedAt": "2026-12-19T14:26:25.302Z",
+    "version": 1026
   }
 }

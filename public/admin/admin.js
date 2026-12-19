@@ -268,6 +268,13 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  function markDraftDirty() {
+    if (statusPill) {
+      statusPill.className = "status-pill pill-draft";
+      statusPill.innerHTML = `<span>●</span> Draft Changes Pending (Unpublished)`;
+    }
+  }
+
   async function loadDraftConfig() {
     try {
       const res = await apiFetch('/api/admin/config/draft');
@@ -533,6 +540,7 @@ document.addEventListener("DOMContentLoaded", () => {
         box1Padding: sl.box1Padding !== undefined ? sl.box1Padding : 3,
         boxes24Padding: sl.boxes24Padding !== undefined ? sl.boxes24Padding : 3,
         certifiedFontSize: sl.certifiedFontSize !== undefined ? sl.certifiedFontSize : 1.45,
+        certifiedPadding: sl.certifiedPadding !== undefined ? sl.certifiedPadding : 6,
         boxes58Padding: sl.boxes58Padding !== undefined ? sl.boxes58Padding : 2.5,
         bottomSealWidth: sl.bottomSealWidth !== undefined ? sl.bottomSealWidth : 39,
         bottomQrWidth: sl.bottomQrWidth !== undefined ? sl.bottomQrWidth : 22,
@@ -555,6 +563,19 @@ document.addEventListener("DOMContentLoaded", () => {
       }
       if (typeof stampDesignerStage !== 'undefined' && stampDesignerStage?.updateStage) {
         stampDesignerStage.updateStage();
+      }
+
+      // Sync Certificate View defaults into Quick Generator so defaults align
+      const qgCountryEl = document.getElementById("qgCountry");
+      if (qgCountryEl && cv.defaultCountry) qgCountryEl.value = cv.defaultCountry;
+      const qgOfficerEl = document.getElementById("qgSignatoryOfficer");
+      if (qgOfficerEl && cv.defaultSignatory) qgOfficerEl.value = cv.defaultSignatory;
+      const qgSigUrlEl = document.getElementById("qgSignatureUrl");
+      const qgSigPrevEl = document.getElementById("qgSigPreview");
+      if (qgSigUrlEl && cv.signatureUrl && !qgSigUrlEl.dataset.userEdited) {
+        qgSigUrlEl.value = cv.signatureUrl;
+        if (qgSigPrevEl) qgSigPrevEl.src = cv.signatureUrl;
+        if (typeof qgSigStage !== 'undefined' && qgSigStage?.updateStage) qgSigStage.updateStage();
       }
     }
 
@@ -1322,6 +1343,8 @@ document.addEventListener("DOMContentLoaded", () => {
       const b1Pad = sl.box1Padding !== undefined ? sl.box1Padding : 3;
       const b24Pad = sl.boxes24Padding !== undefined ? sl.boxes24Padding : 3;
       const certFont = sl.certifiedFontSize !== undefined ? sl.certifiedFontSize : 1.45;
+      const certPad = sl.certifiedPadding !== undefined ? sl.certifiedPadding : Math.max(2, Math.round(b24Pad));
+      const fontScale = (sl.fontScale !== undefined ? sl.fontScale : 100) / 100;
       const b58Pad = sl.boxes58Padding !== undefined ? sl.boxes58Padding : 2.5;
       const bSealW = sl.bottomSealWidth !== undefined ? sl.bottomSealWidth : 39;
       const bQrW = sl.bottomQrWidth !== undefined ? sl.bottomQrWidth : 22;
@@ -1334,6 +1357,7 @@ document.addEventListener("DOMContentLoaded", () => {
       frame.style.setProperty("--floral-offset-y", `${fy}px`);
       frame.style.setProperty("--floral-offset-x", `${fx}px`);
       frame.style.setProperty("--stamp-padding", `${pad}px`);
+      frame.style.setProperty("--stamp-font-scale", fontScale);
       frame.style.setProperty("--table-border", bStyle);
 
       frame.style.setProperty("--box1-split", `${b1Split}%`);
@@ -1342,7 +1366,7 @@ document.addEventListener("DOMContentLoaded", () => {
       frame.style.setProperty("--subtitle-padding", `${subPad}px`);
       frame.style.setProperty("--box1-padding", `${b1Pad}px`);
       frame.style.setProperty("--boxes24-padding", `${b24Pad}px`);
-      frame.style.setProperty("--certified-padding", `${Math.max(2, Math.round(b24Pad))}px`);
+      frame.style.setProperty("--certified-padding", `${certPad}px`);
       frame.style.setProperty("--certified-font-size", `${certFont}rem`);
       frame.style.setProperty("--boxes58-padding", `${b58Pad}px`);
       frame.style.setProperty("--bottom-seal-width", `${bSealW}%`);
@@ -1377,7 +1401,11 @@ document.addEventListener("DOMContentLoaded", () => {
       const disc = document.getElementById("stampDemoDisclaimerWrap");
       const chkWm = document.getElementById("cfgStampShowWatermark");
       const chkDisc = document.getElementById("cfgStampShowDisclaimer");
-      if (wm) wm.style.display = chkWm?.checked ? "" : "none";
+      if (wm) {
+        wm.style.display = chkWm?.checked ? "" : "none";
+        const wmVal = (document.getElementById("cfgCertWatermark")?.value || "").trim() || "GOVTOFPAKISTAN";
+        wm.style.backgroundImage = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='165' height='28' viewBox='0 0 165 28'%3E%3Ctext x='5' y='19' font-family='Arial, sans-serif' font-weight='800' font-size='12.5' fill='rgba(0, 0, 0, 0.055)' letter-spacing='1'%3E${encodeURIComponent(wmVal)}%3C/text%3E%3C/svg%3E")`;
+      }
       if (disc) disc.style.display = chkDisc?.checked ? "" : "none";
 
       // Sync demo signature image if available
@@ -1920,9 +1948,9 @@ document.addEventListener("DOMContentLoaded", () => {
       const brandLogoUrl = draftConfig?.branding?.logoUrl || document.getElementById("logoPreviewImg")?.src || "/uploads/logo_1792329381447.svg";
 
       if (isCustom && customUrl) {
-        prevEmblem.innerHTML = `<img src="${customUrl}" alt="Emblem" style="max-height: 100%; max-width: 100%; object-fit: contain;">`;
-      } else if (isBrand && brandLogoUrl) {
-        prevEmblem.innerHTML = `<img src="${brandLogoUrl}" alt="Emblem" style="max-height: 100%; max-width: 100%; object-fit: contain;">`;
+        prevEmblem.innerHTML = `<img src="${escapeHtml(customUrl)}" alt="Emblem" style="max-height: 100%; max-width: 100%; object-fit: contain;">`;
+      } else if (isBrand && !document.getElementById("radioLogoDefault")?.checked && brandLogoUrl) {
+        prevEmblem.innerHTML = `<img src="${escapeHtml(brandLogoUrl)}" alt="Emblem" style="max-height: 100%; max-width: 100%; object-fit: contain;">`;
       } else {
         prevEmblem.innerHTML = `<svg viewBox="0 0 100 100" width="36" height="36" fill="none" stroke="#01411C" stroke-width="2.5"><path d="M50 10 L82 24 V50 C82 72 50 90 50 90 C50 90 18 72 18 50 V24 Z" fill="rgba(1, 65, 28, 0.08)" stroke="#01411C" stroke-width="3"/><path d="M50 28 L54 36 L63 37 L56 43 L58 52 L50 47 L42 52 L44 43 L37 37 L46 36 Z" fill="#01411C"/><path d="M30 65 Q50 78 70 65" stroke="#01411C" stroke-width="3"/></svg>`;
       }
@@ -1950,9 +1978,9 @@ document.addEventListener("DOMContentLoaded", () => {
 
     let emblemHtml = `<svg viewBox="0 0 100 100" width="46" height="46" fill="none" stroke="#01411C" stroke-width="2.5"><path d="M50 10 L82 24 V50 C82 72 50 90 50 90 C50 90 18 72 18 50 V24 Z" fill="rgba(1, 65, 28, 0.08)" stroke="#01411C" stroke-width="3"/><path d="M50 28 L54 36 L63 37 L56 43 L58 52 L50 47 L42 52 L44 43 L37 37 L46 36 Z" fill="#01411C"/><path d="M30 65 Q50 78 70 65" stroke="#01411C" stroke-width="3"/></svg>`;
     if (isCustom && customUrl) {
-      emblemHtml = `<img src="${customUrl}" alt="Emblem" style="max-height: 48px; max-width: 48px; object-fit: contain;">`;
-    } else if (isBrand && brandLogoUrl) {
-      emblemHtml = `<img src="${brandLogoUrl}" alt="Emblem" style="max-height: 48px; max-width: 48px; object-fit: contain;">`;
+      emblemHtml = `<img src="${escapeHtml(customUrl)}" alt="Emblem" style="max-height: 48px; max-width: 48px; object-fit: contain;">`;
+    } else if (isBrand && !document.getElementById("radioLogoDefault")?.checked && brandLogoUrl) {
+      emblemHtml = `<img src="${escapeHtml(brandLogoUrl)}" alt="Emblem" style="max-height: 48px; max-width: 48px; object-fit: contain;">`;
     }
 
     let testModal = document.getElementById("adminTestNoticeModalOverlay");
@@ -2822,6 +2850,12 @@ document.addEventListener("DOMContentLoaded", () => {
         showToast("Please select a PDF document.", "error");
         return;
       }
+      const isLocal = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+      if (!isLocal && file.size > 3.2 * 1024 * 1024) {
+        showToast("PDF exceeds 3.2MB serverless upload limit (Vercel 4.5MB payload limit). Please compress PDF first.", "error");
+        recPdfFileInput.value = "";
+        return;
+      }
       if (file.size > 10 * 1024 * 1024) {
         showToast("PDF file exceeds 10MB limit.", "error");
         recPdfFileInput.value = "";
@@ -2848,14 +2882,16 @@ document.addEventListener("DOMContentLoaded", () => {
             if (data.fileData) stagedRecordPdfData = data.fileData;
             showToast("Document PDF uploaded successfully.", "success");
           } else {
-            document.getElementById("recPdfFileName").value = file.name;
-            document.getElementById("recPdfUrl").value = `/uploads/${encodeURIComponent(file.name)}`;
-            showToast(data.message || "PDF attached locally.", "info");
+            document.getElementById("recPdfFileName").value = "";
+            document.getElementById("recPdfUrl").value = "";
+            stagedRecordPdfData = "";
+            showToast(data.message || "PDF upload failed on server. Please try again.", "error");
           }
         } catch {
-          document.getElementById("recPdfFileName").value = file.name;
-          document.getElementById("recPdfUrl").value = `/uploads/${encodeURIComponent(file.name)}`;
-          showToast("PDF attached locally.", "info");
+          document.getElementById("recPdfFileName").value = "";
+          document.getElementById("recPdfUrl").value = "";
+          stagedRecordPdfData = "";
+          showToast("Network error uploading PDF to server.", "error");
         }
         recPdfFileInput.value = "";
       };
@@ -3079,8 +3115,15 @@ document.addEventListener("DOMContentLoaded", () => {
         showToast("Only PDF documents are allowed.", "error");
         return;
       }
+      const isLocal = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+      if (!isLocal && file.size > 3.2 * 1024 * 1024) {
+        showToast("PDF exceeds 3.2MB serverless upload limit (Vercel 4.5MB limit). Please compress PDF first.", "error");
+        quickGenFileInput.value = "";
+        return;
+      }
       if (file.size > 10 * 1024 * 1024) {
         showToast("PDF file exceeds 10MB limit.", "error");
+        quickGenFileInput.value = "";
         return;
       }
 
@@ -3105,20 +3148,22 @@ document.addEventListener("DOMContentLoaded", () => {
             document.getElementById("quickGenPdfUrl").value = data.fileUrl;
             if (data.fileData) stagedQgPdfData = data.fileData;
             if (statusEl) {
-              statusEl.innerHTML = `<span style="color: #059669; font-weight: 700;">✓ Ready:</span> ${file.name}`;
+              statusEl.innerHTML = `<span style="color: #059669; font-weight: 700;">✓ Ready:</span> ${escapeHtml(file.name)}`;
             }
             showToast("Document PDF uploaded.", "success");
           } else {
-            document.getElementById("quickGenPdfFileName").value = file.name;
-            document.getElementById("quickGenPdfUrl").value = `/uploads/${encodeURIComponent(file.name)}`;
-            if (statusEl) statusEl.textContent = `Attached: ${file.name}`;
-            showToast(data.message || "Attached locally.", "info");
+            document.getElementById("quickGenPdfFileName").value = "";
+            document.getElementById("quickGenPdfUrl").value = "";
+            stagedQgPdfData = "";
+            if (statusEl) statusEl.textContent = "Upload failed - please retry";
+            showToast(data.message || "PDF upload failed on server.", "error");
           }
         } catch {
-          document.getElementById("quickGenPdfFileName").value = file.name;
-          document.getElementById("quickGenPdfUrl").value = `/uploads/${encodeURIComponent(file.name)}`;
-          if (statusEl) statusEl.textContent = `Attached: ${file.name}`;
-          showToast("Attached locally.", "info");
+          document.getElementById("quickGenPdfFileName").value = "";
+          document.getElementById("quickGenPdfUrl").value = "";
+          stagedQgPdfData = "";
+          if (statusEl) statusEl.textContent = "Upload failed - network error";
+          showToast("Network error uploading PDF to server.", "error");
         }
         quickGenFileInput.value = "";
       };
@@ -3781,6 +3826,18 @@ document.addEventListener("DOMContentLoaded", () => {
       timeout = setTimeout(() => func.apply(this, args), wait);
     };
   }
+
+  // Mark draft dirty whenever any CMS config field changes
+  document.querySelectorAll('[id^="cfg"]').forEach(el => {
+    if (el.id === 'cfgGithubRepo' || el.id === 'cfgGithubBranch' || el.id === 'cfgGithubToken' || el.id === 'cfgAutoCommit' || el.id === 'cfgKvUrl' || el.id === 'cfgKvToken') return;
+    el.addEventListener('input', () => {
+      markDraftDirty();
+      if (el.id === 'cfgCertWatermark' && stampDesignerStage?.updateStage) {
+        stampDesignerStage.updateStage();
+      }
+    });
+    el.addEventListener('change', markDraftDirty);
+  });
 
   // Check auth on load
   checkAuth();
