@@ -109,7 +109,10 @@
     "status": "VERIFIED",
     "securityHash": "c5a5c53935cb3df4c2c4401cc879f0",
     "notes": "Signature verification test record",
-    "createdAt": "2026-10-18T17:36:14.875Z"
+    "createdAt": "2026-10-18T17:36:14.875Z",
+    "archived": true,
+    "archivedAt": "2026-12-20T10:28:22.901Z",
+    "updatedAt": "2026-12-20T10:28:22.901Z"
   },
   {
     "id": "rec-1792343951639-4dtr",
