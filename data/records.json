@@ -216,7 +216,10 @@
     "pdfUrl": "",
     "notes": "Revoked due to administrative compliance order #4492.",
     "createdAt": "2025-05-20T12:00:00Z",
-    "signatureUrl": "/uploads/signature_ali_faraz_clean.png"
+    "signatureUrl": "/uploads/signature_ali_faraz_clean.png",
+    "archived": true,
+    "archivedAt": "2026-12-20T10:29:35.055Z",
+    "updatedAt": "2026-12-20T10:29:35.055Z"
   },
   {
     "id": "rec-1794126880906-s006",
