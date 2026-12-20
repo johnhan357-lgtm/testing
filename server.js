@@ -1149,8 +1149,19 @@ async function handleRequestInner(req, res) {
     });
       let match = records.find(r => r.docNumber && r.docNumber.toUpperCase() === cleanDocNumber);
 
+      // If record is in Archive / Trash, it must NOT verify on live site and must NOT auto-heal from client cache
+      if (match && match.archived) {
+        return sendJson(res, 200, {
+          success: false,
+          status: "NOT_FOUND",
+          authoritativeNotFound: true,
+          docNumber: cleanDocNumber,
+          message: "No matching record was found in the official registry. Please check the document number and date."
+        });
+      }
+
       // Self-Healing Fallback: If not found on ephemeral server, but valid backupRecord provided from client cache
-      if (!match && backupRecord && backupRecord.docNumber && String(backupRecord.docNumber).trim().toUpperCase() === cleanDocNumber) {
+      if (!match && backupRecord && !backupRecord.archived && backupRecord.docNumber && String(backupRecord.docNumber).trim().toUpperCase() === cleanDocNumber) {
         match = {
           ...backupRecord,
           docNumber: cleanDocNumber,
@@ -1624,8 +1635,15 @@ async function handleRequestInner(req, res) {
     if (pathname === '/api/admin/records' && method === 'GET') {
       const q = (parsedUrl.searchParams.get('q') || '').toLowerCase();
       const status = parsedUrl.searchParams.get('status');
+      const archivedParam = (parsedUrl.searchParams.get('archived') || 'false').toLowerCase();
 
       let filtered = records;
+      if (archivedParam === 'only' || archivedParam === 'true') {
+        filtered = filtered.filter(r => !!r.archived);
+      } else if (archivedParam !== 'all') {
+        filtered = filtered.filter(r => !r.archived);
+      }
+
       if (q) {
         filtered = filtered.filter(r =>
           (r.docNumber || '').toLowerCase().includes(q) ||
@@ -1650,7 +1668,11 @@ async function handleRequestInner(req, res) {
       }
 
       const cleanDocNum = data.docNumber.trim().toUpperCase();
-      if (records.some(r => r.docNumber.toUpperCase() === cleanDocNum)) {
+      const existingConflict = records.find(r => r.docNumber && r.docNumber.toUpperCase() === cleanDocNum);
+      if (existingConflict) {
+        if (existingConflict.archived) {
+          return sendJson(res, 400, { success: false, message: `Document ${cleanDocNum} is currently in Archive / Trash. Recover it or Delete Forever from Archive first.` });
+        }
         return sendJson(res, 400, { success: false, message: `A document with number ${cleanDocNum} already exists.` });
       }
 
@@ -1852,17 +1874,70 @@ async function handleRequestInner(req, res) {
       return sendJson(res, 200, { success: true, record: records[index] });
     }
 
-    // DELETE /api/admin/records/:id
+    // POST /api/admin/records/:id/archive (Soft delete -> hide from live site, keep in Archive)
+    const matchArchive = pathname.match(/^\/api\/admin\/records\/([^/]+)\/archive$/);
+    if (matchArchive && method === 'POST') {
+      const recId = decodeURIComponent(matchArchive[1]);
+      let idx = records.findIndex(r => r.id === recId);
+      if (idx === -1 && recId && recId !== 'undefined' && recId !== 'null') {
+        idx = records.findIndex(r => r.docNumber && r.docNumber.toUpperCase() === recId.toUpperCase());
+      }
+      if (idx === -1) {
+        return sendJson(res, 404, { success: false, message: "Record not found." });
+      }
+      records[idx].archived = true;
+      records[idx].archivedAt = new Date().toISOString();
+      records[idx].updatedAt = new Date().toISOString();
+      atomicWriteJson(RECORDS_FILE, records);
+      await syncRecordsToCloud(records, skipCloudSync);
+      return sendJson(res, 200, { success: true, message: "Document moved to Archive. Live verification disabled.", record: records[idx] });
+    }
+
+    // POST /api/admin/records/:id/restore (Recover archived document back to live registry)
+    const matchRestore = pathname.match(/^\/api\/admin\/records\/([^/]+)\/restore$/);
+    if (matchRestore && method === 'POST') {
+      const recId = decodeURIComponent(matchRestore[1]);
+      let idx = records.findIndex(r => r.id === recId);
+      if (idx === -1 && recId && recId !== 'undefined' && recId !== 'null') {
+        idx = records.findIndex(r => r.docNumber && r.docNumber.toUpperCase() === recId.toUpperCase());
+      }
+      if (idx === -1) {
+        return sendJson(res, 404, { success: false, message: "Archived record not found." });
+      }
+      delete records[idx].archived;
+      delete records[idx].archivedAt;
+      records[idx].restoredAt = new Date().toISOString();
+      records[idx].updatedAt = new Date().toISOString();
+      atomicWriteJson(RECORDS_FILE, records);
+      await syncRecordsToCloud(records, skipCloudSync);
+      return sendJson(res, 200, { success: true, message: "Document recovered and restored to Active Registry!", record: records[idx] });
+    }
+
+    // DELETE /api/admin/records/:id (Permanent delete by default, or soft-archive with ?archive=true)
     const matchDel = pathname.match(/^\/api\/admin\/records\/([^/]+)$/);
     if (matchDel && method === 'DELETE') {
       const recId = decodeURIComponent(matchDel[1]);
+      const archiveOnly = (parsedUrl.searchParams.get('archive') || '').toLowerCase() === 'true';
+      if (archiveOnly) {
+        let idx = records.findIndex(r => r.id === recId);
+        if (idx === -1 && recId && recId !== 'undefined' && recId !== 'null') {
+          idx = records.findIndex(r => r.docNumber && r.docNumber.toUpperCase() === recId.toUpperCase());
+        }
+        if (idx === -1) return sendJson(res, 404, { success: false, message: "Record not found." });
+        records[idx].archived = true;
+        records[idx].archivedAt = new Date().toISOString();
+        records[idx].updatedAt = new Date().toISOString();
+        atomicWriteJson(RECORDS_FILE, records);
+        await syncRecordsToCloud(records, skipCloudSync);
+        return sendJson(res, 200, { success: true, message: "Document moved to Archive.", record: records[idx] });
+      }
       let newRecords = records.filter(r => r.id !== recId);
       if (newRecords.length === records.length && recId && recId !== 'undefined' && recId !== 'null') {
         newRecords = records.filter(r => r.docNumber && r.docNumber.toUpperCase() !== recId.toUpperCase());
       }
       atomicWriteJson(RECORDS_FILE, newRecords);
       await syncRecordsToCloud(newRecords, skipCloudSync);
-      return sendJson(res, 200, { success: true, message: "Record deleted successfully." });
+      return sendJson(res, 200, { success: true, message: "Record permanently deleted." });
     }
   }
 

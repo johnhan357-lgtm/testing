@@ -796,8 +796,8 @@ document.addEventListener("DOMContentLoaded", async () => {
 
       let data = await response.json();
 
-      // Self-Healing: If record not found on serverless container, but backupRecord exists
-      if ((!data.success || data.status === "NOT_FOUND") && backupRecord) {
+      // Self-Healing: If record not found on serverless container (and NOT explicitly archived/rejected by server), use backupRecord
+      if (data.status === "NOT_FOUND" && !data.authoritativeNotFound && backupRecord && !backupRecord.archived) {
         data = {
           success: true,
           status: backupRecord.status || "VERIFIED",

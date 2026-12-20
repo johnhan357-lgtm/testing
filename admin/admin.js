@@ -7,6 +7,8 @@ document.addEventListener("DOMContentLoaded", () => {
   let authToken = sessionStorage.getItem("admin_token") || localStorage.getItem("admin_token") || null;
   let draftConfig = null;
   let cachedRecords = [];
+  let cachedArchivedRecords = [];
+  let currentRecordsView = "active"; // "active" | "archived"
 
   // =========================================================================
   // TYPOGRAPHY & FONT CHANGER ENGINE
@@ -2349,6 +2351,28 @@ document.addEventListener("DOMContentLoaded", () => {
 
   const statTotalVerified = document.getElementById("statTotalVerified");
   const statTotalFlagged = document.getElementById("statTotalFlagged");
+  const btnViewActiveRecords = document.getElementById("btnViewActiveRecords");
+  const btnViewArchivedRecords = document.getElementById("btnViewArchivedRecords");
+  const archiveNoticeBanner = document.getElementById("archiveNoticeBanner");
+  const activeRecordsCountBadge = document.getElementById("activeRecordsCountBadge");
+  const archivedRecordsCountBadge = document.getElementById("archivedRecordsCountBadge");
+
+  function setRecordsView(view) {
+    currentRecordsView = view === "archived" ? "archived" : "active";
+    if (btnViewActiveRecords) {
+      btnViewActiveRecords.className = currentRecordsView === "active" ? "btn-primary" : "btn-secondary";
+    }
+    if (btnViewArchivedRecords) {
+      btnViewArchivedRecords.className = currentRecordsView === "archived" ? "btn-primary" : "btn-secondary";
+    }
+    if (archiveNoticeBanner) {
+      archiveNoticeBanner.style.display = currentRecordsView === "archived" ? "block" : "none";
+    }
+    loadRecords();
+  }
+
+  if (btnViewActiveRecords) btnViewActiveRecords.addEventListener("click", () => setRecordsView("active"));
+  if (btnViewArchivedRecords) btnViewArchivedRecords.addEventListener("click", () => setRecordsView("archived"));
 
   function safeSaveRecordsBackup(records) {
     if (!Array.isArray(records)) return;
@@ -2373,32 +2397,36 @@ document.addEventListener("DOMContentLoaded", () => {
     const status = recordStatusFilter ? recordStatusFilter.value : "ALL";
 
     try {
-      // Always fetch full authoritative list from server before merging & filtering client-side
-      const res = await apiFetch('/api/admin/records');
-      let serverRecords = [];
+      // Always fetch full authoritative list (active + archived) from server
+      const res = await apiFetch('/api/admin/records?archived=all');
+      let serverAll = [];
       if (res.ok) {
-        serverRecords = await res.json();
+        serverAll = await res.json();
       }
 
-      // Check browser backup (localStorage)
+      const serverActive = Array.isArray(serverAll) ? serverAll.filter(r => !r.archived) : [];
+      const serverArchived = Array.isArray(serverAll) ? serverAll.filter(r => !!r.archived) : [];
+      const archivedDocKeys = new Set(serverArchived.map(r => r.docNumber && r.docNumber.toUpperCase()).filter(Boolean));
+
+      // Check browser backup (localStorage) - strictly exclude archived records so browser never resurrects Archive items
       let localRecords = [];
       try {
         const localRaw = localStorage.getItem("mofa_records_backup");
         if (localRaw) {
           const parsed = JSON.parse(localRaw);
-          if (Array.isArray(parsed)) localRecords = parsed;
+          if (Array.isArray(parsed)) {
+            localRecords = parsed.filter(r => r && r.docNumber && !r.archived && !archivedDocKeys.has(r.docNumber.toUpperCase()));
+          }
         }
       } catch (_) {}
 
-      // Build unified merged map (server is authoritative for existing records)
+      // Build unified merged map for active records (server is authoritative for existing records)
       const mergedMap = new Map();
-      if (Array.isArray(serverRecords)) {
-        serverRecords.forEach(r => {
-          if (r && r.docNumber) {
-            mergedMap.set(r.docNumber.toUpperCase(), r);
-          }
-        });
-      }
+      serverActive.forEach(r => {
+        if (r && r.docNumber) {
+          mergedMap.set(r.docNumber.toUpperCase(), r);
+        }
+      });
 
       const missingOnServer = [];
       localRecords.forEach(r => {
@@ -2422,9 +2450,14 @@ document.addEventListener("DOMContentLoaded", () => {
       });
 
       cachedRecords = Array.from(mergedMap.values());
+      cachedArchivedRecords = serverArchived;
 
-      // Filter for active search / status
-      let displayRecords = cachedRecords;
+      if (activeRecordsCountBadge) activeRecordsCountBadge.textContent = cachedRecords.length;
+      if (archivedRecordsCountBadge) archivedRecordsCountBadge.textContent = cachedArchivedRecords.length;
+
+      // Filter whichever tab is currently visible (active or archived)
+      const sourceList = currentRecordsView === "archived" ? cachedArchivedRecords : cachedRecords;
+      let displayRecords = sourceList;
       if (q) {
         const qLower = q.toLowerCase();
         displayRecords = displayRecords.filter(r =>
@@ -2442,10 +2475,10 @@ document.addEventListener("DOMContentLoaded", () => {
       renderRecordsTable(displayRecords);
       updateRecordStats(cachedRecords);
 
-      // Keep local backup completely up to date with merged authoritative set
+      // Keep local active backup completely up to date (without archived items)
       safeSaveRecordsBackup(cachedRecords);
 
-      // Auto-heal server in background if any local records are missing on server
+      // Auto-heal server in background if any truly unsynced active local records are missing
       if (missingOnServer.length > 0) {
         if (persistenceAlertBox) persistenceAlertBox.style.display = "none";
         apiFetch("/api/admin/records/import", {
@@ -2467,7 +2500,7 @@ document.addEventListener("DOMContentLoaded", () => {
         if (localRaw) {
           cachedRecords = JSON.parse(localRaw);
           if (Array.isArray(cachedRecords) && cachedRecords.length > 0) {
-            renderRecordsTable(cachedRecords);
+            renderRecordsTable(currentRecordsView === "archived" ? [] : cachedRecords);
             updateRecordStats(cachedRecords);
             showToast("Loaded documents from browser offline backup.", "info");
             return;
@@ -2490,7 +2523,10 @@ document.addEventListener("DOMContentLoaded", () => {
     recordsTableBody.innerHTML = "";
 
     if (records.length === 0) {
-      recordsTableBody.innerHTML = `<tr><td colspan="7" style="text-align: center; color: #6b7280; padding: 25px;">No matching documents registered.</td></tr>`;
+      const emptyMsg = currentRecordsView === "archived"
+        ? "Archive / Trash is empty. Deleted documents wait here safely for recovery or permanent removal."
+        : "No matching documents registered.";
+      recordsTableBody.innerHTML = `<tr><td colspan="7" style="text-align: center; color: #6b7280; padding: 25px;">${emptyMsg}</td></tr>`;
       return;
     }
 
@@ -2509,24 +2545,44 @@ document.addEventListener("DOMContentLoaded", () => {
         ? `<a href="${escapeHtml(pdfHref)}" target="_blank" rel="noopener noreferrer" class="badge-pdf" style="display: inline-block; padding: 2px 7px; background: #e0f2fe; color: #0369a1; border-radius: 4px; font-size: 0.75rem; font-weight: 700; text-decoration: none;">PDF ↗</a>`
         : `<span style="color: #94a3b8; font-size: 0.75rem;">None</span>`;
 
-      row.innerHTML = `
-        <td style="font-weight: 700; font-family: monospace; color: #111827;">${escapeHtml(rec.docNumber)}</td>
-        <td style="font-weight: 600;">${escapeHtml(rec.documentCategory || rec.documentType || "Personal Document")}</td>
-        <td style="color: #4b5563;">${escapeHtml(rec.sealOf || rec.issuingAuthority)}</td>
-        <td style="white-space: nowrap;">${escapeHtml(rec.issueDate)}</td>
-        <td><span class="badge-status ${statusClass}">${rec.status}</span></td>
-        <td>${pdfBadge}</td>
-        <td style="text-align: right; white-space: nowrap;">
-          <button class="btn-secondary btn-copy-qr" data-doc="${escapeHtml(rec.docNumber)}" data-date="${escapeHtml(rec.issueDate)}" style="padding: 4px 8px;" title="Copy QR Verification Link">
-            🔗 Link
-          </button>
-          <button class="btn-secondary btn-qr-download" data-doc="${escapeHtml(rec.docNumber)}" data-date="${escapeHtml(rec.issueDate)}" style="padding: 4px 8px;" title="Download High-Res 1000px QR Code (PNG) for document">
-            📥 QR
-          </button>
-          <button class="btn-secondary btn-rec-edit" data-id="${rec.id}" style="padding: 4px 8px;">Edit</button>
-          <button class="btn-danger btn-rec-del" data-id="${rec.id}" style="padding: 4px 8px;">✕</button>
-        </td>
-      `;
+      if (currentRecordsView === "archived") {
+        const archivedDateStr = rec.archivedAt ? new Date(rec.archivedAt).toLocaleDateString() : "";
+        row.innerHTML = `
+          <td style="font-weight: 700; font-family: monospace; color: #475569;">${escapeHtml(rec.docNumber)}</td>
+          <td style="font-weight: 600; color: #475569;">${escapeHtml(rec.documentCategory || rec.documentType || "Personal Document")}</td>
+          <td style="color: #64748b;">${escapeHtml(rec.sealOf || rec.issuingAuthority)}</td>
+          <td style="white-space: nowrap; color: #64748b;">${escapeHtml(rec.issueDate)}</td>
+          <td><span class="badge-status badge-suspended" title="Archived ${escapeHtml(archivedDateStr)}">ARCHIVED</span></td>
+          <td>${pdfBadge}</td>
+          <td style="text-align: right; white-space: nowrap;">
+            <button class="btn-secondary btn-rec-restore" data-id="${rec.id}" style="padding: 4px 10px; background: #ecfdf5; color: #065f46; border-color: #a7f3d0; font-weight: 600;" title="Recover document back to Live Registry">
+              ♻️ Recover
+            </button>
+            <button class="btn-danger btn-rec-purge" data-id="${rec.id}" style="padding: 4px 10px;" title="Permanently delete forever (cannot undo)">
+              🗑️ Delete Forever
+            </button>
+          </td>
+        `;
+      } else {
+        row.innerHTML = `
+          <td style="font-weight: 700; font-family: monospace; color: #111827;">${escapeHtml(rec.docNumber)}</td>
+          <td style="font-weight: 600;">${escapeHtml(rec.documentCategory || rec.documentType || "Personal Document")}</td>
+          <td style="color: #4b5563;">${escapeHtml(rec.sealOf || rec.issuingAuthority)}</td>
+          <td style="white-space: nowrap;">${escapeHtml(rec.issueDate)}</td>
+          <td><span class="badge-status ${statusClass}">${rec.status}</span></td>
+          <td>${pdfBadge}</td>
+          <td style="text-align: right; white-space: nowrap;">
+            <button class="btn-secondary btn-copy-qr" data-doc="${escapeHtml(rec.docNumber)}" data-date="${escapeHtml(rec.issueDate)}" style="padding: 4px 8px;" title="Copy QR Verification Link">
+              🔗 Link
+            </button>
+            <button class="btn-secondary btn-qr-download" data-doc="${escapeHtml(rec.docNumber)}" data-date="${escapeHtml(rec.issueDate)}" style="padding: 4px 8px;" title="Download High-Res 1000px QR Code (PNG) for document">
+              📥 QR
+            </button>
+            <button class="btn-secondary btn-rec-edit" data-id="${rec.id}" style="padding: 4px 8px;">Edit</button>
+            <button class="btn-danger btn-rec-del" data-id="${rec.id}" style="padding: 4px 8px;" title="Move to Archive (stops live verification, keeps recoverable copy)">Archive</button>
+          </td>
+        `;
+      }
       recordsTableBody.appendChild(row);
     });
 
@@ -2625,27 +2681,76 @@ document.addEventListener("DOMContentLoaded", () => {
       });
     });
 
-    // Delete Record
+    // Archive Record (Soft Delete -> Move to Archive tab & disable live verification)
     recordsTableBody.querySelectorAll(".btn-rec-del").forEach(btn => {
       btn.addEventListener("click", async () => {
         const id = btn.dataset.id;
         const targetRec = cachedRecords.find(r => r.id === id);
-        if (!confirm(`Are you sure you want to permanently delete document ${targetRec?.docNumber || id}?`)) return;
+        if (!confirm(`Move document "${targetRec?.docNumber || id}" to Archive / Trash?\n\n• Live website verification will immediately stop.\n• You can Recover it or Delete Forever from the Archive tab.`)) return;
 
         try {
-          const res = await apiFetch(`/api/admin/records/${encodeURIComponent(id)}`, { method: 'DELETE' });
+          const res = await apiFetch(`/api/admin/records/${encodeURIComponent(id)}/archive`, { method: 'POST' });
           if (res.ok) {
-            // Also remove from client backup so it doesn't auto-restore
+            // Also remove from active browser backup so it doesn't auto-resurrect
             try {
               const curBackup = JSON.parse(localStorage.getItem('mofa_records_backup') || '[]');
               const filtered = curBackup.filter(r => r.id !== id && (!targetRec || r.docNumber?.toUpperCase() !== targetRec.docNumber?.toUpperCase()));
               safeSaveRecordsBackup(filtered);
             } catch (_) {}
 
-            showToast("Document deleted successfully.", "success");
+            showToast("Document moved to Archive. Live verification disabled.", "success");
             await loadRecords();
           } else {
-            showToast("Failed to delete record.", "error");
+            showToast("Failed to archive record.", "error");
+          }
+        } catch {
+          showToast("Network error archiving record.", "error");
+        }
+      });
+    });
+
+    // Recover Archived Record back to Active Registry
+    recordsTableBody.querySelectorAll(".btn-rec-restore").forEach(btn => {
+      btn.addEventListener("click", async () => {
+        const id = btn.dataset.id;
+        const targetRec = cachedArchivedRecords.find(r => r.id === id);
+        if (!confirm(`Recover document "${targetRec?.docNumber || id}" and make it live again?`)) return;
+
+        try {
+          const res = await apiFetch(`/api/admin/records/${encodeURIComponent(id)}/restore`, { method: 'POST' });
+          const data = await res.json().catch(() => ({}));
+          if (res.ok && data.success) {
+            showToast("Document recovered to Active Registry!", "success");
+            await loadRecords();
+          } else {
+            showToast(data.message || "Failed to recover document.", "error");
+          }
+        } catch {
+          showToast("Network error recovering document.", "error");
+        }
+      });
+    });
+
+    // Permanently Delete Forever from Archive
+    recordsTableBody.querySelectorAll(".btn-rec-purge").forEach(btn => {
+      btn.addEventListener("click", async () => {
+        const id = btn.dataset.id;
+        const targetRec = cachedArchivedRecords.find(r => r.id === id);
+        if (!confirm(`DELETE FOREVER: "${targetRec?.docNumber || id}"?\n\nThis will permanently erase the record and CANNOT be undone.`)) return;
+
+        try {
+          const res = await apiFetch(`/api/admin/records/${encodeURIComponent(id)}?permanent=true`, { method: 'DELETE' });
+          if (res.ok) {
+            try {
+              const curBackup = JSON.parse(localStorage.getItem('mofa_records_backup') || '[]');
+              const filtered = curBackup.filter(r => r.id !== id && (!targetRec || r.docNumber?.toUpperCase() !== targetRec.docNumber?.toUpperCase()));
+              safeSaveRecordsBackup(filtered);
+            } catch (_) {}
+
+            showToast("Document permanently deleted forever.", "success");
+            await loadRecords();
+          } else {
+            showToast("Failed to permanently delete record.", "error");
           }
         } catch {
           showToast("Network error deleting record.", "error");
@@ -2742,8 +2847,9 @@ document.addEventListener("DOMContentLoaded", () => {
   // Export Records Backup (JSON)
   if (btnExportRecords) {
     btnExportRecords.addEventListener("click", () => {
-      const recordsToExport = (cachedRecords && cachedRecords.length > 0)
-        ? cachedRecords
+      const combined = [...(cachedRecords || []), ...(cachedArchivedRecords || [])];
+      const recordsToExport = combined.length > 0
+        ? combined
         : JSON.parse(localStorage.getItem("mofa_records_backup") || "[]");
 
       const blob = new Blob([JSON.stringify(recordsToExport, null, 2)], { type: "application/json" });
@@ -2784,7 +2890,8 @@ document.addEventListener("DOMContentLoaded", () => {
           });
           const data = await res.json();
           if (res.ok && data.success) {
-            localStorage.setItem("mofa_records_backup", JSON.stringify(data.records || recordsArr));
+            const activeImported = (data.records || recordsArr).filter(r => !r.archived);
+            safeSaveRecordsBackup(activeImported);
             showToast(data.message || "Records imported successfully!", "success");
             await loadRecords();
           } else {
