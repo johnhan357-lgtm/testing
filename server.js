@@ -953,12 +953,14 @@ initAdminNav();
 loadSessions();
 
 function parseBody(req) {
-  // 1. If Vercel or any serverless runtime pre-parsed the body
+  // 1. If Vercel or any serverless runtime pre-parsed a non-empty body
   if (req.body !== undefined && req.body !== null) {
     if (typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
-      return Promise.resolve(req.body);
+      if (Object.keys(req.body).length > 0 || req.readableEnded) {
+        return Promise.resolve(req.body);
+      }
     }
-    if (Buffer.isBuffer(req.body)) {
+    if (Buffer.isBuffer(req.body) && req.body.length > 0) {
       const str = req.body.toString('utf8');
       if (!str.trim()) return Promise.resolve({});
       try {
@@ -967,8 +969,7 @@ function parseBody(req) {
         return Promise.resolve(str);
       }
     }
-    if (typeof req.body === 'string') {
-      if (!req.body.trim()) return Promise.resolve({});
+    if (typeof req.body === 'string' && req.body.trim().length > 0) {
       try {
         return Promise.resolve(JSON.parse(req.body));
       } catch (err) {
@@ -978,20 +979,28 @@ function parseBody(req) {
   }
 
   // 2. Fallback to stream reading for standard Node.js server
+  // IMPORTANT: Check req.readableEnded (NOT req.complete), because after async awaits (e.g. ensureCloudSync),
+  // TCP payload can have arrived (req.complete === true) while chunks are still buffered unread (readableEnded === false).
   return new Promise((resolve, reject) => {
-    if (req.complete) {
+    if (req.readableEnded) {
       return resolve({});
     }
 
-    let body = '';
+    const chunks = [];
+    let totalBytes = 0;
     req.on('data', chunk => {
-      body += chunk;
-      if (body.length > 16 * 1024 * 1024) { // 16MB limit (accommodates 10MB base64 payloads)
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (totalBytes > 16 * 1024 * 1024) { // 16MB limit (accommodates 10MB base64 payloads)
         req.destroy();
         reject(new Error('Payload too large'));
+        return;
       }
+      chunks.push(buf);
     });
     req.on('end', () => {
+      if (chunks.length === 0) return resolve({});
+      const body = Buffer.concat(chunks).toString('utf8');
       if (!body) return resolve({});
       try {
         resolve(JSON.parse(body));

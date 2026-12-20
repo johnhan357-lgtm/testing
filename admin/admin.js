@@ -1127,6 +1127,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
     async function processSignatureDataUrl(dataUrl, fileName = 'signature.png') {
       if (!dataUrl) return;
+      const safeFileName = (fileName && String(fileName).trim()) ? String(fileName).trim() : 'signature.png';
       stagedData = dataUrl;
       if (imgEl) imgEl.src = dataUrl;
       updateStage();
@@ -1137,7 +1138,7 @@ document.addEventListener("DOMContentLoaded", () => {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            fileName: fileName,
+            fileName: safeFileName,
             fileData: dataUrl,
             fileType: 'signature'
           })
