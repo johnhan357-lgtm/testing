@@ -138,7 +138,10 @@
     "securityHash": "00149c101ad9929dfc44cd85cea568",
     "notes": "Generated via Admin Certificate Template",
     "createdAt": "2026-10-18T17:19:11.639Z",
-    "signatureUrl": "/uploads/signature_ali_faraz_clean.png"
+    "signatureUrl": "/uploads/signature_ali_faraz_clean.png",
+    "archived": true,
+    "archivedAt": "2026-12-20T10:28:48.405Z",
+    "updatedAt": "2026-12-20T10:28:48.405Z"
   },
   {
     "id": "rec-mofa-apostille",
