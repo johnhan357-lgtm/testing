@@ -247,7 +247,9 @@
     "securityHash": "09dd0c72ee1d7a6adc15c64c911abc",
     "notes": "Generated via Admin Certificate Template",
     "createdAt": "2026-11-08T08:34:40.906Z",
-    "updatedAt": "2026-11-08T08:39:19.707Z"
+    "updatedAt": "2026-12-20T10:30:57.967Z",
+    "archived": true,
+    "archivedAt": "2026-12-20T10:30:57.967Z"
   },
   {
     "id": "rec-1794246845056-83h4",
