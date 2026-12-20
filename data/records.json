@@ -86,7 +86,10 @@
     "status": "VERIFIED",
     "securityHash": "b8f419c83692d95e0cba897103ec19",
     "notes": "Restored user certificate record",
-    "createdAt": "2026-11-01T14:36:54.821Z"
+    "createdAt": "2026-11-01T14:36:54.821Z",
+    "archived": true,
+    "archivedAt": "2026-12-20T10:28:37.932Z",
+    "updatedAt": "2026-12-20T10:28:37.932Z"
   },
   {
     "id": "rec-1792344974875-zwvq",
