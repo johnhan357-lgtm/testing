@@ -351,7 +351,16 @@ async function syncRecordsToCloud(records, skip = false) {
   if (tasks.length === 0) return { success: false, reason: 'No cloud persistence configured' };
   if (IS_SERVERLESS) {
     const results = await Promise.allSettled(tasks);
-    return { success: results.some(r => r.status === 'fulfilled' && r.value && r.value.success), results };
+    const anyOk = results.some(r => r.status === 'fulfilled' && r.value && r.value.success);
+    if (anyOk) {
+      const syncNow = new Date().toISOString();
+      const msg = `Synced ${records.length} document records to cloud`;
+      saveCloudConfig({ lastSyncedAt: syncNow, lastSyncStatus: 'success', lastSyncMessage: msg });
+      if (cfg.kvRestApiUrl && cfg.kvRestApiToken) {
+        await kvSet('mofa_cloud_meta', { lastSyncedAt: syncNow, lastSyncStatus: 'success', lastSyncMessage: msg }).catch(() => {});
+      }
+    }
+    return { success: anyOk, results };
   }
   Promise.allSettled(tasks).catch(() => {});
   return { queued: true };
@@ -486,12 +495,13 @@ async function ensureCloudSync(force = false) {
 
   try {
     if (hasKv) {
-      const [kvRecords, kvConfig, kvDraft, kvNav, kvAuth] = await Promise.all([
+      const [kvRecords, kvConfig, kvDraft, kvNav, kvAuth, kvCloudMeta] = await Promise.all([
         fetchFromKV(),
         fetchConfigFromKV(),
         kvGet('mofa_draft_config'),
         kvGet('mofa_admin_nav'),
-        kvGet('mofa_auth')
+        kvGet('mofa_auth'),
+        kvGet('mofa_cloud_meta')
       ]);
       if (kvRecords && Array.isArray(kvRecords)) {
         const diskRecords = readJsonSafe(RECORDS_FILE, []);
@@ -516,6 +526,16 @@ async function ensureCloudSync(force = false) {
       }
       if (kvAuth && kvAuth.hash) {
         atomicWriteJson(AUTH_FILE, kvAuth);
+      }
+      if (kvCloudMeta && kvCloudMeta.lastSyncedAt) {
+        const curMeta = getCloudConfig();
+        if (!curMeta.lastSyncedAt || new Date(kvCloudMeta.lastSyncedAt).getTime() > new Date(curMeta.lastSyncedAt).getTime()) {
+          saveCloudConfig({
+            lastSyncedAt: kvCloudMeta.lastSyncedAt,
+            lastSyncStatus: kvCloudMeta.lastSyncStatus || 'success',
+            lastSyncMessage: kvCloudMeta.lastSyncMessage || 'Synchronized with Upstash KV'
+          });
+        }
       }
     } else if (IS_SERVERLESS && isColdStart && cfg.githubToken && cfg.githubRepo) {
       // GitHub-only fallback on cold start so newly committed changes load immediately
@@ -1893,30 +1913,75 @@ async function handleRequestInner(req, res) {
 
         if (data.triggerSync) {
           const records = readJsonSafe(RECORDS_FILE, []);
+          const pubCfg = readJsonSafe(PUBLISHED_CONFIG_FILE, DEFAULT_CONFIG);
+          const draftCfg = readJsonSafe(DRAFT_CONFIG_FILE, pubCfg);
+          const navCfg = readJsonSafe(ADMIN_NAV_FILE, DEFAULT_ADMIN_NAV);
+          const authCfg = getAuthData();
+          const upStore = getUploadsStore();
+
+          let ghOk = false;
+          let kvOk = false;
+          let errReasons = [];
+
+          if (saved.kvRestApiUrl && saved.kvRestApiToken) {
+            const kvTasks = [
+              syncToKV(records),
+              syncConfigToKV(pubCfg),
+              kvSet('mofa_draft_config', draftCfg),
+              kvSet('mofa_admin_nav', navCfg),
+              kvSet('mofa_auth', authCfg)
+            ];
+            for (const [fname, fobj] of Object.entries(upStore)) {
+              if (fobj && fobj.data) {
+                kvTasks.push(kvSet(`mofa_upload:${fname}`, { mimeType: fobj.mimeType || 'application/octet-stream', data: fobj.data }));
+              }
+            }
+            const kvRes = await Promise.allSettled(kvTasks);
+            kvOk = kvRes[0]?.status === 'fulfilled' && !!kvRes[0].value?.success;
+            if (!kvOk) errReasons.push('Upstash KV write failed');
+          }
+
           if (saved.githubToken && saved.githubRepo) {
             syncResult = await commitRecordsToGitHub(records, "Manual cloud sync from admin panel [skip ci]");
+            await commitConfigFileToGitHub(pubCfg, "Manual CMS config sync [skip ci]");
+            ghOk = !!(syncResult && syncResult.success);
+            if (!ghOk && syncResult?.reason) errReasons.push(syncResult.reason);
           }
-          if (saved.kvRestApiUrl && saved.kvRestApiToken) {
-            await syncToKV(records);
+
+          const syncNow = new Date().toISOString();
+          const status = (kvOk || ghOk) ? 'success' : 'error';
+          const targets = [kvOk ? 'Upstash KV' : null, ghOk ? 'GitHub' : null].filter(Boolean).join(' & ');
+          const msg = status === 'success'
+            ? `Synchronized ${records.length} records & settings to ${targets}${errReasons.length ? ' (Note: ' + errReasons.join('; ') + ')' : ''}`
+            : (errReasons.join('; ') || 'No cloud target configured');
+
+          saveCloudConfig({
+            lastSyncedAt: syncNow,
+            lastSyncStatus: status,
+            lastSyncMessage: msg
+          });
+          if (kvOk) {
+            await kvSet('mofa_cloud_meta', { lastSyncedAt: syncNow, lastSyncStatus: status, lastSyncMessage: msg }).catch(() => {});
           }
         }
 
+        const latest = getCloudConfig();
         return sendJson(res, 200, {
           success: true,
-          message: syncResult && !syncResult.success ? `Settings saved, but sync failed: ${syncResult.reason}` : "Cloud persistence settings saved and synchronized!",
+          message: latest.lastSyncStatus === 'error' ? `Settings saved, but sync issue: ${latest.lastSyncMessage}` : "Cloud persistence settings saved and synchronized!",
           config: {
-            githubRepo: saved.githubRepo,
-            githubBranch: saved.githubBranch,
-            githubFilePath: saved.githubFilePath,
-            autoCommit: saved.autoCommit,
-            hasGithubToken: !!saved.githubToken,
-            githubTokenMasked: saved.githubToken ? `ghp_••••••••${saved.githubToken.slice(-4)}` : "",
-            kvRestApiUrl: saved.kvRestApiUrl,
-            hasKvToken: !!saved.kvRestApiToken,
-            kvTokenMasked: saved.kvRestApiToken ? `••••••••${saved.kvRestApiToken.slice(-4)}` : "",
-            lastSyncedAt: saved.lastSyncedAt,
-            lastSyncStatus: saved.lastSyncStatus,
-            lastSyncMessage: saved.lastSyncMessage
+            githubRepo: latest.githubRepo,
+            githubBranch: latest.githubBranch,
+            githubFilePath: latest.githubFilePath,
+            autoCommit: latest.autoCommit,
+            hasGithubToken: !!latest.githubToken,
+            githubTokenMasked: latest.githubToken ? `ghp_••••••••${latest.githubToken.slice(-4)}` : "",
+            kvRestApiUrl: latest.kvRestApiUrl,
+            hasKvToken: !!latest.kvRestApiToken,
+            kvTokenMasked: latest.kvRestApiToken ? `••••••••${latest.kvRestApiToken.slice(-4)}` : "",
+            lastSyncedAt: latest.lastSyncedAt,
+            lastSyncStatus: latest.lastSyncStatus,
+            lastSyncMessage: latest.lastSyncMessage
           },
           syncResult
         });
